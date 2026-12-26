@@ -7,6 +7,8 @@ import { OverviewScreen } from "./screens/OverviewScreen";
 import { ImportAnalyzeScreen } from "./screens/ImportAnalyzeScreen";
 import { ReviewScreen } from "./screens/ReviewScreen";
 import { ProcessExportScreen } from "./screens/ProcessExportScreen";
+import { ReportsScreen } from "./screens/ReportsScreen";
+import { SettingsScreen } from "./screens/SettingsScreen";
 
 export default function App() {
   const { theme, mode, activeNav } = useWorkspaceStore();
@@ -35,11 +37,10 @@ export default function App() {
               <ReviewScreen />
             ) : activeNav === "process" ? (
               <ProcessExportScreen />
+            ) : activeNav === "reports" ? (
+              <ReportsScreen />
             ) : (
-              <div className="text-sm text-[var(--text-secondary)]">
-                Active screen:{" "}
-                <strong className="text-[var(--text-primary)]">{activeNav}</strong>
-              </div>
+              <SettingsScreen />
             )}
           </section>
         </main>

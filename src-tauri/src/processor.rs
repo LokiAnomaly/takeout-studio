@@ -23,6 +23,22 @@ fn is_media(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn resolve_exiftool_cmd() -> PathBuf {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(dir) = exe_path.parent() {
+            let bundled = dir.join("resources").join("exiftool.exe");
+            if bundled.exists() {
+                return bundled;
+            }
+            let adjacent = dir.join("exiftool.exe");
+            if adjacent.exists() {
+                return adjacent;
+            }
+        }
+    }
+    PathBuf::from("exiftool")
+}
+
 pub fn check_preflight(output_path: &str) -> PreflightInfo {
     let target = Path::new(output_path);
     let disks = Disks::new_with_refreshed_list();
@@ -42,7 +58,7 @@ pub fn check_preflight(output_path: &str) -> PreflightInfo {
         }
     }
 
-    let exiftool_available = Command::new("exiftool")
+    let exiftool_available = Command::new(resolve_exiftool_cmd())
         .arg("-ver")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -110,7 +126,7 @@ pub fn run_export(
     let total = media_paths.len() as u64;
 
     // 2. Spawn persistent exiftool -stay_open worker if available
-    let mut exif_child = Command::new("exiftool")
+    let mut exif_child = Command::new(resolve_exiftool_cmd())
         .args(["-stay_open", "True", "-@", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

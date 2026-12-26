@@ -13,6 +13,11 @@ export function Titlebar() {
         data-tauri-drag-region
         className="flex items-center gap-2 text-xs font-medium tracking-tight"
       >
+        <img
+          src="/icon.png"
+          alt=""
+          className="w-4 h-4 object-contain pointer-events-none"
+        />
         <span>Takeout Studio</span>
       </div>
 
