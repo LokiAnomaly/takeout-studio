@@ -1,0 +1,44 @@
+import { Minus, Square, X } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+
+const appWindow = getCurrentWindow();
+
+export function Titlebar() {
+  return (
+    <header
+      data-tauri-drag-region
+      className="h-9 shrink-0 flex items-center justify-between pl-4 text-[var(--text-secondary)] select-none"
+    >
+      <div
+        data-tauri-drag-region
+        className="flex items-center gap-2 text-xs font-medium tracking-tight"
+      >
+        <span>Takeout Studio</span>
+      </div>
+
+      <div className="flex items-center h-full">
+        <button
+          onClick={() => appWindow.minimize()}
+          aria-label="Minimize"
+          className="h-full w-11 flex items-center justify-center hover:bg-[var(--surface-glass-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+        >
+          <Minus className="w-3.5 h-3.5" />
+        </button>
+        <button
+          onClick={() => appWindow.toggleMaximize()}
+          aria-label="Maximize"
+          className="h-full w-11 flex items-center justify-center hover:bg-[var(--surface-glass-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+        >
+          <Square className="w-3 h-3" />
+        </button>
+        <button
+          onClick={() => appWindow.close()}
+          aria-label="Close"
+          className="h-full w-11 flex items-center justify-center hover:bg-red-500/80 hover:text-white transition-colors cursor-pointer"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </header>
+  );
+}

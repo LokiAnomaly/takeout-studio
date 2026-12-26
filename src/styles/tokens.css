@@ -4,6 +4,7 @@
    Modes:  dark (default) | light
    ========================================================= */
 
+/* --- Monochrome (Default) --- */
 :root,
 [data-theme="mono"][data-mode="dark"] {
   --bg-canvas: #080808;
@@ -29,10 +30,12 @@
 }
 
 [data-theme="mono"][data-mode="light"] {
-  --bg-canvas: #f6f6f6;
-  --surface-solid: rgba(255, 255, 255, 0.94);
+  --bg-canvas: #e6e7ea;
+  --bg-ambient: radial-gradient(circle at 15% 15%, rgba(255, 255, 255, 0.9), transparent 45%),
+                radial-gradient(circle at 85% 85%, rgba(180, 185, 195, 0.45), transparent 50%);
+  --surface-solid: rgba(255, 255, 255, 0.92);
   --surface-elevated: #ffffff;
-  --surface-glass: rgba(255, 255, 255, 0.58);
+  --surface-glass: rgba(255, 255, 255, 0.55);
   --surface-glass-hover: rgba(255, 255, 255, 0.78);
 
   --text-primary: #111111;
@@ -43,8 +46,9 @@
   --accent-fg: #ffffff;
   --accent-soft: rgba(17, 17, 17, 0.08);
 
-  --border-hairline: rgba(0, 0, 0, 0.08);
-  --border-specular: rgba(255, 255, 255, 0.85);
+  --border-hairline: rgba(0, 0, 0, 0.12);
+  --border-specular: rgba(255, 255, 255, 0.95);
+  --glass-shadow: 0 2px 6px rgba(0, 0, 0, 0.06), 0 12px 32px rgba(0, 0, 0, 0.08);
 }
 
 /* --- Warm Stone (Sand / Greige Nude) --- */
@@ -54,30 +58,39 @@
   --surface-elevated: rgba(33, 29, 26, 0.96);
   --surface-glass: rgba(214, 198, 178, 0.055);
   --surface-glass-hover: rgba(214, 198, 178, 0.095);
+
   --text-primary: #f2ede7;
   --text-secondary: #a89f96;
   --text-muted: #736b63;
+
   --accent: #cbbba8;
   --accent-fg: #14110f;
   --accent-soft: rgba(203, 187, 168, 0.15);
+
   --border-hairline: rgba(214, 198, 178, 0.11);
   --border-specular: rgba(242, 237, 231, 0.18);
 }
 
 [data-theme="stone"][data-mode="light"] {
-  --bg-canvas: #f4f1ec;
-  --surface-solid: rgba(252, 250, 247, 0.94);
+  --bg-canvas: #e6e0d8;
+  --bg-ambient: radial-gradient(circle at 15% 15%, rgba(255, 252, 247, 0.85), transparent 45%),
+                radial-gradient(circle at 85% 85%, rgba(190, 174, 155, 0.45), transparent 50%);
+  --surface-solid: rgba(253, 251, 248, 0.92);
   --surface-elevated: #ffffff;
-  --surface-glass: rgba(255, 253, 250, 0.62);
+  --surface-glass: rgba(255, 253, 250, 0.58);
   --surface-glass-hover: rgba(255, 253, 250, 0.82);
+
   --text-primary: #24201c;
   --text-secondary: #635b52;
   --text-muted: #91877d;
+
   --accent: #5e5347;
   --accent-fg: #faf8f5;
   --accent-soft: rgba(94, 83, 71, 0.1);
-  --border-hairline: rgba(36, 32, 28, 0.09);
-  --border-specular: rgba(255, 255, 255, 0.9);
+
+  --border-hairline: rgba(36, 32, 28, 0.13);
+  --border-specular: rgba(255, 255, 255, 0.95);
+  --glass-shadow: 0 2px 6px rgba(36, 32, 28, 0.06), 0 12px 32px rgba(36, 32, 28, 0.09);
 }
 
 /* --- Soft Clay (Muted Blush / Terracotta Nude) --- */
@@ -87,14 +100,39 @@
   --surface-elevated: rgba(35, 30, 30, 0.96);
   --surface-glass: rgba(208, 175, 165, 0.055);
   --surface-glass-hover: rgba(208, 175, 165, 0.095);
+
   --text-primary: #f4eeec;
   --text-secondary: #ad9e9a;
   --text-muted: #786965;
+
   --accent: #c9a79e;
   --accent-fg: #171211;
   --accent-soft: rgba(201, 167, 158, 0.15);
+
   --border-hairline: rgba(208, 175, 165, 0.11);
   --border-specular: rgba(244, 238, 236, 0.18);
+}
+
+[data-theme="clay"][data-mode="light"] {
+  --bg-canvas: #e9dfdb;
+  --bg-ambient: radial-gradient(circle at 15% 15%, rgba(255, 250, 248, 0.85), transparent 45%),
+                radial-gradient(circle at 85% 85%, rgba(200, 168, 158, 0.4), transparent 50%);
+  --surface-solid: rgba(253, 250, 248, 0.92);
+  --surface-elevated: #ffffff;
+  --surface-glass: rgba(255, 251, 249, 0.58);
+  --surface-glass-hover: rgba(255, 251, 249, 0.82);
+
+  --text-primary: #282120;
+  --text-secondary: #695b58;
+  --text-muted: #968682;
+
+  --accent: #7a5c54;
+  --accent-fg: #fcf9f7;
+  --accent-soft: rgba(122, 92, 84, 0.1);
+
+  --border-hairline: rgba(40, 33, 32, 0.13);
+  --border-specular: rgba(255, 255, 255, 0.95);
+  --glass-shadow: 0 2px 6px rgba(40, 33, 32, 0.06), 0 12px 32px rgba(40, 33, 32, 0.09);
 }
 
 /* --- Ash Sage (Desaturated Mineral) --- */
@@ -104,66 +142,73 @@
   --surface-elevated: rgba(28, 34, 32, 0.96);
   --surface-glass: rgba(168, 190, 180, 0.055);
   --surface-glass-hover: rgba(168, 190, 180, 0.095);
+
   --text-primary: #edf2f0;
   --text-secondary: #98a6a0;
   --text-muted: #65736d;
+
   --accent: #a5b8af;
   --accent-fg: #0f1311;
   --accent-soft: rgba(165, 184, 175, 0.15);
+
   --border-hairline: rgba(168, 190, 180, 0.11);
   --border-specular: rgba(237, 242, 240, 0.18);
 }
 
-[data-theme="clay"][data-mode="light"] {
-  --bg-canvas: #f6f1ee;
-  --surface-solid: rgba(253, 250, 248, 0.94);
-  --surface-elevated: #ffffff;
-  --surface-glass: rgba(255, 251, 249, 0.62);
-  --surface-glass-hover: rgba(255, 251, 249, 0.82);
-  --text-primary: #282120;
-  --text-secondary: #695b58;
-  --text-muted: #968682;
-  --accent: #7a5c54;
-  --accent-fg: #fcf9f7;
-  --accent-soft: rgba(122, 92, 84, 0.1);
-  --border-hairline: rgba(40, 33, 32, 0.09);
-  --border-specular: rgba(255, 255, 255, 0.9);
-}
-
 [data-theme="sage"][data-mode="light"] {
-  --bg-canvas: #f0f3f1;
-  --surface-solid: rgba(248, 250, 249, 0.94);
+  --bg-canvas: #dfe6e2;
+  --bg-ambient: radial-gradient(circle at 15% 15%, rgba(248, 252, 250, 0.85), transparent 45%),
+                radial-gradient(circle at 85% 85%, rgba(155, 178, 166, 0.42), transparent 50%);
+  --surface-solid: rgba(249, 252, 250, 0.92);
   --surface-elevated: #ffffff;
-  --surface-glass: rgba(250, 252, 251, 0.62);
-  --surface-glass-hover: rgba(250, 252, 251, 0.82);
+  --surface-glass: rgba(250, 253, 251, 0.58);
+  --surface-glass-hover: rgba(250, 253, 251, 0.82);
+
   --text-primary: #1d2421;
   --text-secondary: #53615b;
   --text-muted: #82918b;
+
   --accent: #4a5e55;
   --accent-fg: #f7faf8;
   --accent-soft: rgba(74, 94, 85, 0.1);
-  --border-hairline: rgba(29, 36, 33, 0.09);
-  --border-specular: rgba(255, 255, 255, 0.9);
+
+  --border-hairline: rgba(29, 36, 33, 0.13);
+  --border-specular: rgba(255, 255, 255, 0.95);
+  --glass-shadow: 0 2px 6px rgba(29, 36, 33, 0.06), 0 12px 32px rgba(29, 36, 33, 0.09);
 }
 
 /* =========================================================
    TWO-TIER LIQUID GLASS MATERIALS
    ========================================================= */
 
+/* Subtle ambient backdrop so glass refracts cleanly */
+body {
+  background-color: var(--bg-canvas);
+  background-image: var(
+    --bg-ambient,
+    radial-gradient(circle at 12% 12%, rgba(255, 255, 255, 0.06), transparent 40%),
+    radial-gradient(circle at 88% 88%, rgba(255, 255, 255, 0.03), transparent 45%)
+  );
+  background-attachment: fixed;
+}
+
 /* Tier 1: Chrome, Sidebar, Stepper, Floating Bars */
 .liquid-glass {
   background: var(--surface-glass);
-  backdrop-filter: blur(22px) saturate(145%);
-  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
   border: 1px solid var(--border-hairline);
   box-shadow:
     inset 0 1px 0 var(--border-specular),
-    0 8px 30px rgba(0, 0, 0, 0.18);
+    inset 1px 0 0 rgba(255, 255, 255, 0.08),
+    var(--glass-shadow, 0 4px 16px rgba(0, 0, 0, 0.35), 0 12px 32px rgba(0, 0, 0, 0.25));
 }
 
 /* Tier 2: Dense Data, Review Queues, Logs */
 .matte-surface {
   background: var(--surface-solid);
   border: 1px solid var(--border-hairline);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  box-shadow:
+    inset 0 1px 0 var(--border-specular),
+    0 2px 10px rgba(0, 0, 0, 0.06);
 }

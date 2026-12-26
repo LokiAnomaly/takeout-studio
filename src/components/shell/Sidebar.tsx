@@ -36,7 +36,7 @@ export function Sidebar() {
     useWorkspaceStore();
 
   return (
-    <aside className="liquid-glass w-60 shrink-0 flex flex-col justify-between p-4 m-3 rounded-2xl">
+    <aside className="liquid-glass w-60 shrink-0 flex flex-col justify-between p-4 rounded-2xl">
       <div>
         {/* Brand Header */}
         <div className="px-2 pb-5 mb-4 border-b border-[var(--border-hairline)]">
