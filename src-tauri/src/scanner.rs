@@ -72,21 +72,25 @@ pub fn scan_directory(root: &str) -> Result<ScanSummary, String> {
         }
     }
 
-    let dir_index = matcher::build_json_index(&json_paths);
+let dir_index = matcher::build_json_index(&json_paths);
 
     let mut ready_to_process: u64 = 0;
-    let mut missing_dates: u64 = 0;
-    let mut ambiguous_matches: u64 = 0;
+    let mut missing_files: Vec<String> = Vec::new();
+    let mut ambiguous_files: Vec<String> = Vec::new();
 
     for (media, _) in &media_files {
         match matcher::match_sidecar(media, &json_paths, &dir_index) {
             MatchStatus::Matched(_) => ready_to_process += 1,
-            MatchStatus::Ambiguous => ambiguous_matches += 1,
-            MatchStatus::Missing => missing_dates += 1,
+            MatchStatus::Ambiguous => {
+                ambiguous_files.push(media.to_string_lossy().into_owned())
+            }
+            MatchStatus::Missing => {
+                missing_files.push(media.to_string_lossy().into_owned())
+            }
         }
     }
 
-    let possible_duplicates = dedup::count_duplicates(&media_files);
+    let duplicate_files = dedup::find_duplicates(&media_files);
 
     Ok(ScanSummary {
         source_path: root.to_string(),
@@ -97,8 +101,11 @@ pub fn scan_directory(root: &str) -> Result<ScanSummary, String> {
         albums_found: album_dirs.len() as u64,
         ignored_files,
         ready_to_process,
-        missing_dates,
-        possible_duplicates,
-        ambiguous_matches,
+        missing_dates: missing_files.len() as u64,
+        possible_duplicates: duplicate_files.len() as u64,
+        ambiguous_matches: ambiguous_files.len() as u64,
+        missing_files,
+        duplicate_files,
+        ambiguous_files,
     })
 }

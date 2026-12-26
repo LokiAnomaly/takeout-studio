@@ -6,6 +6,7 @@ import { WorkflowStepper } from "./components/shell/WorkflowStepper";
 import { OverviewScreen } from "./screens/OverviewScreen";
 import { ImportAnalyzeScreen } from "./screens/ImportAnalyzeScreen";
 import { ReviewScreen } from "./screens/ReviewScreen";
+import { ProcessExportScreen } from "./screens/ProcessExportScreen";
 
 export default function App() {
   const { theme, mode, activeNav } = useWorkspaceStore();
@@ -32,6 +33,8 @@ export default function App() {
               <ImportAnalyzeScreen />
             ) : activeNav === "review" ? (
               <ReviewScreen />
+            ) : activeNav === "process" ? (
+              <ProcessExportScreen />
             ) : (
               <div className="text-sm text-[var(--text-secondary)]">
                 Active screen:{" "}

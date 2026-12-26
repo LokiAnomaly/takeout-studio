@@ -26,9 +26,9 @@ fn hash_full(path: &Path) -> Option<[u8; 32]> {
     Some(*hasher.finalize().as_bytes())
 }
 
-/// Returns the total count of duplicate media files (extra copies beyond the first).
-pub fn count_duplicates(media_files: &[(PathBuf, u64)]) -> u64 {
-    // Stage 1: Group by exact byte size (skip 0-byte files)
+
+/// Returns the paths of duplicate media files (extra copies beyond the first).
+pub fn find_duplicates(media_files: &[(PathBuf, u64)]) -> Vec<String> {
     let mut by_size: HashMap<u64, Vec<&PathBuf>> = HashMap::new();
     for (path, size) in media_files {
         if *size > 0 {
@@ -43,10 +43,9 @@ pub fn count_duplicates(media_files: &[(PathBuf, u64)]) -> u64 {
         .collect();
 
     if size_candidates.is_empty() {
-        return 0;
+        return Vec::new();
     }
 
-    // Stage 2: Parallel 64 KB prefix hash
     let prefix_hashes: Vec<(&PathBuf, [u8; 32])> = size_candidates
         .par_iter()
         .filter_map(|p| hash_prefix(p).map(|h| (*p, h)))
@@ -64,19 +63,24 @@ pub fn count_duplicates(media_files: &[(PathBuf, u64)]) -> u64 {
         .collect();
 
     if full_candidates.is_empty() {
-        return 0;
+        return Vec::new();
     }
 
-    // Stage 3: Parallel full-file blake3 hash
-    let full_hashes: Vec<[u8; 32]> = full_candidates
+    let full_hashes: Vec<(&PathBuf, [u8; 32])> = full_candidates
         .par_iter()
-        .filter_map(|p| hash_full(p))
+        .filter_map(|p| hash_full(p).map(|h| (*p, h)))
         .collect();
 
-    let mut counts: HashMap<[u8; 32], u64> = HashMap::new();
-    for h in full_hashes {
-        *counts.entry(h).or_insert(0) += 1;
+    let mut seen: HashMap<[u8; 32], bool> = HashMap::new();
+    let mut dup_paths: Vec<String> = Vec::new();
+
+    for (p, h) in full_hashes {
+        if seen.contains_key(&h) {
+            dup_paths.push(p.to_string_lossy().into_owned());
+        } else {
+            seen.insert(h, true);
+        }
     }
 
-    counts.into_values().filter(|&c| c > 1).map(|c| c - 1).sum()
+    dup_paths
 }

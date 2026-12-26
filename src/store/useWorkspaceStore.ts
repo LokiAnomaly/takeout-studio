@@ -23,6 +23,9 @@ export interface ReviewDecisions {
 }
 
 export interface ScanSummary {
+  missingFiles: string[];
+  duplicateFiles: string[];
+  ambiguousFiles: string[];
   sourcePath: string;
   totalBytes: number;
   photosFound: number;
@@ -36,6 +39,19 @@ export interface ScanSummary {
   ambiguousMatches: number;
 }
 
+export interface ProcessErrorItem {
+  file: string;
+  reason: string;
+}
+
+export interface ProcessReport {
+  outputPath: string;
+  exportedCount: number;
+  metadataWritten: number;
+  skippedCount: number;
+  errors: ProcessErrorItem[];
+}
+
 interface WorkspaceState {
   activeNav: NavSection;
   theme: ThemeId;
@@ -43,6 +59,8 @@ interface WorkspaceState {
   scanSummary: ScanSummary | null;
   isScanning: boolean;
   isProcessing: boolean;
+  outputPath: string;
+  processReport: ProcessReport | null;
   decisions: ReviewDecisions;
 
   setActiveNav: (nav: NavSection) => void;
@@ -50,6 +68,9 @@ interface WorkspaceState {
   toggleMode: () => void;
   setScanSummary: (summary: ScanSummary | null) => void;
   setIsScanning: (val: boolean) => void;
+  setIsProcessing: (val: boolean) => void;
+  setOutputPath: (path: string) => void;
+  setProcessReport: (report: ProcessReport | null) => void;
   updateDecisions: (patch: Partial<ReviewDecisions>) => void;
 }
 
@@ -60,6 +81,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
   scanSummary: null,
   isScanning: false,
   isProcessing: false,
+  outputPath: "",
+  processReport: null,
   decisions: {
     missingDateRule: "parse_filename",
     duplicateRule: "keep_first",
@@ -74,9 +97,13 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
   setScanSummary: (scanSummary) =>
     set((s) => ({
       scanSummary,
+      processReport: null,
       decisions: { ...s.decisions, approved: false },
     })),
   setIsScanning: (isScanning) => set({ isScanning }),
+  setIsProcessing: (isProcessing) => set({ isProcessing }),
+  setOutputPath: (outputPath) => set({ outputPath }),
+  setProcessReport: (processReport) => set({ processReport }),
   updateDecisions: (patch) =>
     set((s) => ({
       decisions: { ...s.decisions, ...patch },

@@ -10,15 +10,16 @@ const STAGES = [
 ];
 
 export function WorkflowStepper() {
-  const { scanSummary, isProcessing, decisions } = useWorkspaceStore();
-  
+  const { scanSummary, isProcessing, decisions, processReport } =
+  useWorkspaceStore();
 
-  // Derive real stage index from workspace state
   const currentStage = !scanSummary
-  ? 1
-  : isProcessing || decisions.approved
-  ? 4
-  : 3;
+    ? 1
+    : processReport
+    ? 5
+    : isProcessing || decisions.approved
+    ? 4
+    : 3;
 
   return (
     <div className="liquid-glass rounded-2xl px-5 py-3.5 flex items-center justify-between gap-2">
