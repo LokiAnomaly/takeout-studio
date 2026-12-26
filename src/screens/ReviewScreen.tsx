@@ -1,0 +1,356 @@
+import { useState } from "react";
+import {
+  CalendarX,
+  Copy,
+  FileQuestion,
+  CheckCircle2,
+  ArrowRight,
+  FolderOpen,
+  Info,
+} from "lucide-react";
+import {
+  useWorkspaceStore,
+  MissingDateRule,
+  DuplicateRule,
+  AmbiguousRule,
+} from "../store/useWorkspaceStore";
+
+type InfoSection = "missing" | "duplicates" | "ambiguous";
+
+export function ReviewScreen() {
+  const { scanSummary, decisions, updateDecisions, setActiveNav } =
+    useWorkspaceStore();
+
+  const [openInfo, setOpenInfo] = useState<Record<InfoSection, boolean>>({
+    missing: false,
+    duplicates: false,
+    ambiguous: false,
+  });
+
+  function toggleInfo(section: InfoSection) {
+    setOpenInfo((prev) => ({ ...prev, [section]: !prev[section] }));
+  }
+
+  if (!scanSummary) {
+    return (
+      <div className="m-auto max-w-md text-center space-y-4">
+        <div className="w-12 h-12 rounded-2xl liquid-glass mx-auto flex items-center justify-center">
+          <FolderOpen className="w-5 h-5 text-[var(--text-primary)]" />
+        </div>
+        <h1 className="text-xl font-semibold tracking-tight">
+          Nothing to review yet
+        </h1>
+        <p className="text-sm text-[var(--text-secondary)]">
+          Import and analyze a Google Photos Takeout folder first to inspect
+          missing metadata, duplicates, and uncertain matches.
+        </p>
+        <button
+          onClick={() => setActiveNav("import")}
+          className="px-4 py-2 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90 cursor-pointer"
+        >
+          Go to Import & Analyze
+        </button>
+      </div>
+    );
+  }
+
+  function handleApprove() {
+    updateDecisions({ approved: true });
+    setActiveNav("process");
+  }
+
+  return (
+    <div className="w-full space-y-6">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">
+            Review & Resolution Rules
+          </h1>
+          <p className="text-sm text-[var(--text-secondary)] mt-1">
+            Choose how Takeout Studio should handle flagged items during export.
+            Your original Takeout folder remains untouched.
+          </p>
+        </div>
+
+        {decisions.approved && (
+          <span className="liquid-glass px-3 py-1 rounded-full text-xs font-medium flex items-center gap-1.5 shrink-0">
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            Decisions approved
+          </span>
+        )}
+      </div>
+
+      {/* Category 1: Missing Metadata */}
+      <div className="liquid-glass rounded-2xl p-5 space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <CalendarX className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold">Missing photo details</h2>
+                <button
+                  onClick={() => toggleInfo("missing")}
+                  aria-label="More info about missing photo details"
+                  title="Why does this happen?"
+                  className={`p-1 rounded-md transition-colors cursor-pointer ${
+                    openInfo.missing
+                      ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Info className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p className="text-xs text-[var(--text-muted)]">
+                No matching Google info file was found for these items.
+              </p>
+            </div>
+          </div>
+          <span className="matte-surface px-2.5 py-1 rounded-lg text-xs font-semibold shrink-0">
+            {scanSummary.missingDates.toLocaleString()} items
+          </span>
+        </div>
+
+        {openInfo.missing && (
+          <div className="matte-surface rounded-xl p-3.5 text-xs text-[var(--text-secondary)] leading-relaxed space-y-1">
+            <p>
+              Google Takeout stores dates, locations, and descriptions in
+              separate <code className="text-[var(--text-primary)]">.json</code>{" "}
+              files. Sometimes a photo is exported without its sidecar—often
+              screenshots, WhatsApp images, or files split across different
+              Takeout ZIPs.
+            </p>
+            <p className="text-[var(--text-muted)]">
+              Parsing from filename recovers dates from patterns like{" "}
+              <code>IMG_20240512_183000.jpg</code> automatically.
+            </p>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+          {(
+            [
+              {
+                id: "parse_filename",
+                title: "Parse date from filename",
+                desc: "Read dates from IMG_YYYYMMDD or WhatsApp names; otherwise keep existing EXIF.",
+              },
+              {
+                id: "use_folder_year",
+                title: "Keep original file dates",
+                desc: "Copy files as-is without modifying their timestamps.",
+              },
+              {
+                id: "skip",
+                title: "Skip unmatched files",
+                desc: "Leave these out of the export and list them in the final report.",
+              },
+            ] as { id: MissingDateRule; title: string; desc: string }[]
+          ).map((opt) => {
+            const active = decisions.missingDateRule === opt.id;
+            return (
+              <button
+                key={opt.id}
+                onClick={() =>
+                  updateDecisions({ missingDateRule: opt.id, approved: false })
+                }
+                className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                  active
+                    ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                    : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+                }`}
+              >
+                <div className="text-xs font-semibold">{opt.title}</div>
+                <div className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+                  {opt.desc}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Category 2: Possible Duplicates */}
+      <div className="liquid-glass rounded-2xl p-5 space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <Copy className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold">Duplicate photos & videos</h2>
+                <button
+                  onClick={() => toggleInfo("duplicates")}
+                  aria-label="More info about duplicate files"
+                  title="Why does this happen?"
+                  className={`p-1 rounded-md transition-colors cursor-pointer ${
+                    openInfo.duplicates
+                      ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Info className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p className="text-xs text-[var(--text-muted)]">
+                Identical copies found across your year folders and albums.
+              </p>
+            </div>
+          </div>
+          <span className="matte-surface px-2.5 py-1 rounded-lg text-xs font-semibold shrink-0">
+            {scanSummary.possibleDuplicates.toLocaleString()} items
+          </span>
+        </div>
+
+        {openInfo.duplicates && (
+          <div className="matte-surface rounded-xl p-3.5 text-xs text-[var(--text-secondary)] leading-relaxed space-y-1">
+            <p>
+              Whenever a photo belongs to an album, Google Takeout exports it
+              twice: once inside <code>Photos from YYYY</code> and again inside
+              the album folder.
+            </p>
+            <p className="text-[var(--text-muted)]">
+              Takeout Studio verifies exact byte-for-byte matches using BLAKE3
+              hashing, so similar-looking burst shots are never mistakenly
+              flagged as duplicates.
+            </p>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          {(
+            [
+              {
+                id: "keep_first",
+                title: "Keep one copy (Recommended)",
+                desc: "Export only one copy of each identical file to save disk space.",
+              },
+              {
+                id: "keep_all",
+                title: "Keep all copies",
+                desc: "Export every copy into its respective folder or album.",
+              },
+            ] as { id: DuplicateRule; title: string; desc: string }[]
+          ).map((opt) => {
+            const active = decisions.duplicateRule === opt.id;
+            return (
+              <button
+                key={opt.id}
+                onClick={() =>
+                  updateDecisions({ duplicateRule: opt.id, approved: false })
+                }
+                className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                  active
+                    ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                    : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+                }`}
+              >
+                <div className="text-xs font-semibold">{opt.title}</div>
+                <div className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+                  {opt.desc}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Category 3: Uncertain Matches */}
+      <div className="liquid-glass rounded-2xl p-5 space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <FileQuestion className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold">Uncertain photo details</h2>
+                <button
+                  onClick={() => toggleInfo("ambiguous")}
+                  aria-label="More info about uncertain photo details"
+                  title="Why does this happen?"
+                  className={`p-1 rounded-md transition-colors cursor-pointer ${
+                    openInfo.ambiguous
+                      ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <Info className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p className="text-xs text-[var(--text-muted)]">
+                Multiple info files could belong to the same photo, so we won&apos;t guess.
+              </p>
+            </div>
+          </div>
+          <span className="matte-surface px-2.5 py-1 rounded-lg text-xs font-semibold shrink-0">
+            {scanSummary.ambiguousMatches.toLocaleString()} items
+          </span>
+        </div>
+
+        {openInfo.ambiguous && (
+          <div className="matte-surface rounded-xl p-3.5 text-xs text-[var(--text-secondary)] leading-relaxed space-y-1">
+            <p>
+              Google cuts off long filenames after ~46 characters. If two photos
+              in the same folder share a very long prefix (such as screenshots
+              or burst photos), their <code>.json</code> info files can get
+              shortened to look nearly identical.
+            </p>
+            <p className="text-[var(--text-muted)]">
+              To avoid stamping the wrong date or GPS location onto a memory,
+              Takeout Studio flags these instead of guessing silently.
+            </p>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          {(
+            [
+              {
+                id: "skip",
+                title: "Keep original file as-is (Safest)",
+                desc: "Copy the file without changing its date or location, and flag it in the report.",
+              },
+              {
+                id: "use_first_match",
+                title: "Use closest match",
+                desc: "Apply the most likely info file found in the same folder.",
+              },
+            ] as { id: AmbiguousRule; title: string; desc: string }[]
+          ).map((opt) => {
+            const active = decisions.ambiguousRule === opt.id;
+            return (
+              <button
+                key={opt.id}
+                onClick={() =>
+                  updateDecisions({ ambiguousRule: opt.id, approved: false })
+                }
+                className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                  active
+                    ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                    : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+                }`}
+              >
+                <div className="text-xs font-semibold">{opt.title}</div>
+                <div className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+                  {opt.desc}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Approval Footer */}
+      <div className="flex items-center justify-between pt-2">
+        <span className="text-xs text-[var(--text-muted)]">
+          Approving these rules unlocks Stage 4 (Process & Export).
+        </span>
+        <button
+          onClick={handleApprove}
+          className="px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90 flex items-center gap-2 cursor-pointer"
+        >
+          <span>Approve decisions & continue</span>
+          <ArrowRight className="w-4 h-4" />
+        </button>
+      </div>
+    </div>
+  );
+}
