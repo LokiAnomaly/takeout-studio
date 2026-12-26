@@ -1,1 +1,6 @@
-src-tauri/resources/** linguist-vendored
+@"
+src-tauri/resources/* linguist-vendored
+src-tauri/resources/**/* linguist-vendored
+*.pm linguist-vendored
+*.pl linguist-vendored
+"@ | Set-Content -Path .gitattributes -Encoding ascii
