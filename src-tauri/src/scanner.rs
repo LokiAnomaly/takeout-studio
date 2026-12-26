@@ -1,3 +1,5 @@
+use crate::dedup;
+use crate::matcher::{self, MatchStatus};
 use crate::models::ScanSummary;
 use jwalk::WalkDir;
 use std::collections::HashSet;
@@ -29,7 +31,7 @@ pub fn scan_directory(root: &str) -> Result<ScanSummary, String> {
     let mut json_sidecars: u64 = 0;
     let mut ignored_files: u64 = 0;
 
-    let mut media_paths: Vec<PathBuf> = Vec::new();
+    let mut media_files: Vec<(PathBuf, u64)> = Vec::new();
     let mut json_paths: HashSet<PathBuf> = HashSet::new();
     let mut album_dirs: HashSet<PathBuf> = HashSet::new();
 
@@ -39,9 +41,8 @@ pub fn scan_directory(root: &str) -> Result<ScanSummary, String> {
         }
 
         let path = entry.path();
-        if let Ok(meta) = entry.metadata() {
-            total_bytes += meta.len();
-        }
+        let file_size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        total_bytes += file_size;
 
         if is_ext(&path, PHOTO_EXTS) {
             photos_found += 1;
@@ -54,10 +55,10 @@ pub fn scan_directory(root: &str) -> Result<ScanSummary, String> {
                     album_dirs.insert(parent.to_path_buf());
                 }
             }
-            media_paths.push(path);
+            media_files.push((path, file_size));
         } else if is_ext(&path, VIDEO_EXTS) {
             videos_found += 1;
-            media_paths.push(path);
+            media_files.push((path, file_size));
         } else if path
             .extension()
             .and_then(|e| e.to_str())
@@ -71,25 +72,21 @@ pub fn scan_directory(root: &str) -> Result<ScanSummary, String> {
         }
     }
 
-    // Fast Pass-1 check: exact .json or .supplemental-metadata.json sidecar
+    let dir_index = matcher::build_json_index(&json_paths);
+
     let mut ready_to_process: u64 = 0;
     let mut missing_dates: u64 = 0;
+    let mut ambiguous_matches: u64 = 0;
 
-    for media in &media_paths {
-        let mut exact_json = media.as_os_str().to_os_string();
-        exact_json.push(".json");
-
-        let mut supp_json = media.as_os_str().to_os_string();
-        supp_json.push(".supplemental-metadata.json");
-
-        if json_paths.contains(Path::new(&exact_json))
-            || json_paths.contains(Path::new(&supp_json))
-        {
-            ready_to_process += 1;
-        } else {
-            missing_dates += 1;
+    for (media, _) in &media_files {
+        match matcher::match_sidecar(media, &json_paths, &dir_index) {
+            MatchStatus::Matched(_) => ready_to_process += 1,
+            MatchStatus::Ambiguous => ambiguous_matches += 1,
+            MatchStatus::Missing => missing_dates += 1,
         }
     }
+
+    let possible_duplicates = dedup::count_duplicates(&media_files);
 
     Ok(ScanSummary {
         source_path: root.to_string(),
@@ -101,7 +98,7 @@ pub fn scan_directory(root: &str) -> Result<ScanSummary, String> {
         ignored_files,
         ready_to_process,
         missing_dates,
-        possible_duplicates: 0, // Populated in Phase 3 (dedup.rs)
-        ambiguous_matches: 0,   // Populated in Phase 3 (matcher.rs)
+        possible_duplicates,
+        ambiguous_matches,
     })
 }

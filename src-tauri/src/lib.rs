@@ -1,3 +1,5 @@
+mod dedup;
+mod matcher;
 mod models;
 mod scanner;
 
