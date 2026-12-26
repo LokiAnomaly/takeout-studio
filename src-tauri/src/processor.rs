@@ -1,3 +1,6 @@
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
 use crate::matcher::{self, MatchStatus};
 use crate::models::{
     PreflightInfo, ProcessErrorItem, ProcessProgress, ProcessReport, ReviewDecisions,
@@ -39,9 +42,15 @@ fn resolve_exiftool_cmd() -> PathBuf {
     PathBuf::from("exiftool")
 }
 
+fn exiftool_command() -> Command {
+    let mut cmd = Command::new(resolve_exiftool_cmd());
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    cmd
+}
+
 pub fn check_preflight(output_path: &str) -> PreflightInfo {
     let target = Path::new(output_path);
-    let disks = Disks::new_with_refreshed_list();
 
     // Find the disk with the longest matching mount point prefix
     let mut best_match_len = 0;
@@ -58,7 +67,7 @@ pub fn check_preflight(output_path: &str) -> PreflightInfo {
         }
     }
 
-    let exiftool_available = Command::new(resolve_exiftool_cmd())
+    let exiftool_available = exiftool_command()
         .arg("-ver")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -126,7 +135,7 @@ pub fn run_export(
     let total = media_paths.len() as u64;
 
     // 2. Spawn persistent exiftool -stay_open worker if available
-    let mut exif_child = Command::new(resolve_exiftool_cmd())
+    let mut exif_child = exiftool_command()
         .args(["-stay_open", "True", "-@", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
