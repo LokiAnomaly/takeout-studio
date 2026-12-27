@@ -1,3 +1,4 @@
+mod updater;
 mod dedup;
 mod matcher;
 mod models;
@@ -43,7 +44,9 @@ pub fn run() {
             check_preflight,
             start_export,
             open_folder,
-            open_url
+            open_url,
+            updater::check_for_update,
+            updater::install_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

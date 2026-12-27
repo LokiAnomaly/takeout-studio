@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Sun,
@@ -7,8 +8,14 @@ import {
   Cpu,
   User,
   ExternalLink,
+  RefreshCw,
+  Download,
 } from "lucide-react";
-import { useWorkspaceStore, ThemeId } from "../store/useWorkspaceStore";
+import {
+  useWorkspaceStore,
+  ThemeId,
+  UpdateInfo,
+} from "../store/useWorkspaceStore";
 
 const THEMES: { id: ThemeId; name: string; desc: string }[] = [
   { id: "mono", name: "Monochrome", desc: "Pure black & white editorial" },
@@ -18,10 +25,44 @@ const THEMES: { id: ThemeId; name: string; desc: string }[] = [
 ];
 
 export function SettingsScreen() {
-  const { theme, mode, setTheme, toggleMode } = useWorkspaceStore();
+  const {
+    theme,
+    mode,
+    setTheme,
+    toggleMode,
+    autoCheckUpdates,
+    setAutoCheckUpdates,
+    setUpdateInfo,
+  } = useWorkspaceStore();
+
+  const [checking, setChecking] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(
+    null
+  );
 
   function handleOpenUrl(url: string) {
     invoke("open_url", { url }).catch(() => {});
+  }
+
+  async function handleManualCheck() {
+    setChecking(true);
+    setStatusMsg(null);
+    try {
+      const info = await invoke<UpdateInfo>("check_for_update");
+      if (info.hasUpdate) {
+        setAvailableUpdate(info);
+        setStatusMsg(`Version v${info.latestVersion} is available.`);
+        setUpdateInfo(info);
+      } else {
+        setAvailableUpdate(null);
+        setStatusMsg(`You're up to date (v${info.currentVersion}).`);
+      }
+    } catch (err) {
+      setStatusMsg(`Could not check for updates: ${String(err)}`);
+    } finally {
+      setChecking(false);
+    }
   }
 
   return (
@@ -82,6 +123,73 @@ export function SettingsScreen() {
         </div>
       </div>
 
+      {/* App Updates */}
+      <div className="liquid-glass rounded-2xl p-5 space-y-4">
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <RefreshCw className="w-4 h-4 text-[var(--text-secondary)]" />
+          <span>App updates</span>
+        </div>
+
+        <div className="matte-surface rounded-xl px-4 py-3 flex items-center justify-between gap-4">
+          <div>
+            <div className="text-xs font-semibold text-[var(--text-primary)]">
+              Automatically check for updates on startup
+            </div>
+            <div className="text-xs text-[var(--text-muted)] mt-0.5">
+              Checks GitHub Releases for newer versions. Your photos and archive
+              data are never sent.
+            </div>
+          </div>
+
+          <button
+            role="switch"
+            aria-checked={autoCheckUpdates}
+            onClick={() => setAutoCheckUpdates(!autoCheckUpdates)}
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+              autoCheckUpdates ? "bg-[var(--accent)]" : "bg-[var(--border)]"
+            }`}
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-[var(--accent-fg)] transition-transform ${
+                autoCheckUpdates ? "translate-x-4.5" : "translate-x-1"
+              }`}
+            />
+          </button>
+        </div>
+
+        <div className="matte-surface rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <span className="text-xs text-[var(--text-muted)]">
+            {statusMsg ?? "Manually check GitHub for a new release."}
+          </span>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {availableUpdate && (
+              <button
+                onClick={() => setUpdateInfo(availableUpdate)}
+                className="px-3.5 py-2 rounded-xl text-xs font-medium bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90 flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Install v{availableUpdate.latestVersion}</span>
+              </button>
+            )}
+            <button
+              onClick={handleManualCheck}
+              disabled={checking}
+              className={`px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 disabled:opacity-50 cursor-pointer ${
+                availableUpdate
+                  ? "matte-surface hover:bg-[var(--surface-glass-hover)]"
+                  : "bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90"
+              }`}
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${checking ? "animate-spin" : ""}`}
+              />
+              <span>{checking ? "Checking..." : "Check for updates"}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
       {/* Safety Guardrails */}
       <div className="liquid-glass rounded-2xl p-5 space-y-3">
         <div className="flex items-center gap-2 text-sm font-semibold">
@@ -112,7 +220,7 @@ export function SettingsScreen() {
           <span>Engine stack</span>
         </div>
         <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-          Takeout Studio v0.1.0 · Tauri v2 + Rust parallel scanner (jwalk),
+          Takeout Studio v0.1.1 · Tauri v2 + Rust parallel scanner (jwalk),
           BLAKE3 deduplication (rayon), and persistent exiftool -stay_open
           metadata writer.
         </p>

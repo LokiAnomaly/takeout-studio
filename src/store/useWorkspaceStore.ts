@@ -52,6 +52,15 @@ export interface ProcessReport {
   errors: ProcessErrorItem[];
 }
 
+export interface UpdateInfo {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  changelog: string;
+  downloadUrl: string | null;
+  releaseUrl: string;
+}
+
 interface WorkspaceState {
   activeNav: NavSection;
   theme: ThemeId;
@@ -62,6 +71,8 @@ interface WorkspaceState {
   outputPath: string;
   processReport: ProcessReport | null;
   decisions: ReviewDecisions;
+  autoCheckUpdates: boolean;
+  updateInfo: UpdateInfo | null;
 
   setActiveNav: (nav: NavSection) => void;
   setTheme: (theme: ThemeId) => void;
@@ -72,6 +83,8 @@ interface WorkspaceState {
   setOutputPath: (path: string) => void;
   setProcessReport: (report: ProcessReport | null) => void;
   updateDecisions: (patch: Partial<ReviewDecisions>) => void;
+  setAutoCheckUpdates: (enabled: boolean) => void;
+  setUpdateInfo: (info: UpdateInfo | null) => void;
 }
 
 export const useWorkspaceStore = create<WorkspaceState>((set) => ({
@@ -89,6 +102,8 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
     ambiguousRule: "skip",
     approved: false,
   },
+  autoCheckUpdates: localStorage.getItem("ts_auto_check_updates") !== "false",
+  updateInfo: null,
 
   setActiveNav: (activeNav) => set({ activeNav }),
   setTheme: (theme) => set({ theme }),
@@ -108,4 +123,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
     set((s) => ({
       decisions: { ...s.decisions, ...patch },
     })),
+  setAutoCheckUpdates: (enabled) => {
+    localStorage.setItem("ts_auto_check_updates", String(enabled));
+    set({ autoCheckUpdates: enabled });
+  },
+  setUpdateInfo: (updateInfo) => set({ updateInfo }),
 }));
