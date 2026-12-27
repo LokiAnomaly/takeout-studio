@@ -14,11 +14,18 @@ export type ColorMode = "dark" | "light";
 export type MissingDateRule = "parse_filename" | "use_folder_year" | "skip";
 export type DuplicateRule = "keep_first" | "keep_all";
 export type AmbiguousRule = "skip" | "use_first_match";
+export type OutputMode = "preserve" | "year_month" | "flat";
+export type AlbumMode = "keep_separate" | "merge" | "skip_albums";
 
 export interface ReviewDecisions {
   missingDateRule: MissingDateRule;
   duplicateRule: DuplicateRule;
   ambiguousRule: AmbiguousRule;
+  skipTrash: boolean;
+  writeFavorites: boolean;
+  writePeopleTags: boolean;
+  outputMode: OutputMode;
+  albumMode: AlbumMode;
   approved: boolean;
 }
 
@@ -26,6 +33,8 @@ export interface ScanSummary {
   missingFiles: string[];
   duplicateFiles: string[];
   ambiguousFiles: string[];
+  trashFiles: string[];
+  existingExifFiles: string[];
   sourcePath: string;
   totalBytes: number;
   photosFound: number;
@@ -37,6 +46,8 @@ export interface ScanSummary {
   missingDates: number;
   possibleDuplicates: number;
   ambiguousMatches: number;
+  trashFilesFound: number;
+  existingExifCount: number;
 }
 
 export interface ProcessErrorItem {
@@ -49,6 +60,7 @@ export interface ProcessReport {
   exportedCount: number;
   metadataWritten: number;
   skippedCount: number;
+  cancelled: boolean;
   errors: ProcessErrorItem[];
 }
 
@@ -100,6 +112,11 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
     missingDateRule: "parse_filename",
     duplicateRule: "keep_first",
     ambiguousRule: "skip",
+    skipTrash: true,
+    writeFavorites: true,
+    writePeopleTags: true,
+    outputMode: "preserve",
+    albumMode: "keep_separate",
     approved: false,
   },
   autoCheckUpdates: localStorage.getItem("ts_auto_check_updates") !== "false",

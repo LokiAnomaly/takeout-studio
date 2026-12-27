@@ -7,6 +7,10 @@ import {
   ArrowRight,
   FolderOpen,
   Info,
+  Trash2,
+  Camera,
+  Star,
+  Users,
 } from "lucide-react";
 import {
   useWorkspaceStore,
@@ -15,7 +19,7 @@ import {
   AmbiguousRule,
 } from "../store/useWorkspaceStore";
 
-type InfoSection = "missing" | "duplicates" | "ambiguous";
+type InfoSection = "missing" | "duplicates" | "ambiguous" | "trash";
 
 export function ReviewScreen() {
   const { scanSummary, decisions, updateDecisions, setActiveNav } =
@@ -25,13 +29,17 @@ export function ReviewScreen() {
     missing: false,
     duplicates: false,
     ambiguous: false,
+    trash: false,
   });
 
   const [openFiles, setOpenFiles] = useState<Record<InfoSection, boolean>>({
     missing: false,
     duplicates: false,
     ambiguous: false,
+    trash: false,
   });
+
+  const [showExifFiles, setShowExifFiles] = useState(false);
 
   function toggleInfo(section: InfoSection) {
     setOpenInfo((prev) => ({ ...prev, [section]: !prev[section] }));
@@ -71,15 +79,16 @@ export function ReviewScreen() {
 
   return (
     <div className="w-full flex-1 flex flex-col justify-between gap-6">
-      <div className="space-y-6">
+      <div className="space-y-5">
         <div className="flex items-start justify-between gap-4">
           <div>
             <h1 className="text-xl font-semibold tracking-tight">
               Review & Resolution Rules
             </h1>
             <p className="text-sm text-[var(--text-secondary)] mt-1">
-              Choose how Takeout Studio should handle flagged items during
-              export. Your original Takeout folder remains untouched.
+              Choose how Takeout Studio should handle flagged items and metadata
+              enrichment during export. Your original Takeout folder remains
+              untouched.
             </p>
           </div>
 
@@ -131,6 +140,41 @@ export function ReviewScreen() {
             </button>
           </div>
 
+          {/* Existing Camera EXIF Reassurance Banner */}
+          {scanSummary.existingExifCount > 0 && (
+            <div className="matte-surface rounded-xl p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-[var(--text-secondary)]">
+                  <Camera className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                  <span>
+                    <strong className="text-[var(--text-primary)]">
+                      {scanSummary.existingExifCount.toLocaleString()}
+                    </strong>{" "}
+                    of these already contain valid embedded camera EXIF dates.
+                  </span>
+                </div>
+                <button
+                  onClick={() => setShowExifFiles((v) => !v)}
+                  className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                >
+                  {showExifFiles ? "Hide list ▲" : "View list ▼"}
+                </button>
+              </div>
+
+              {showExifFiles && (
+                <div className="max-h-36 overflow-y-auto pt-1 border-t border-[var(--border-hairline)]">
+                  <ul className="space-y-1 text-xs font-mono text-[var(--text-muted)]">
+                    {scanSummary.existingExifFiles.map((file) => (
+                      <li key={file} className="truncate" title={file}>
+                        {file}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+
           {openInfo.missing && (
             <div className="matte-surface rounded-xl p-3.5 text-xs text-[var(--text-secondary)] leading-relaxed space-y-1">
               <p>
@@ -143,7 +187,9 @@ export function ReviewScreen() {
               </p>
               <p className="text-[var(--text-muted)]">
                 Parsing from filename recovers dates from patterns like{" "}
-                <code>IMG_20240512_183000.jpg</code> automatically.
+                <code>IMG_20240512_183000.jpg</code>, <code>PXL_...</code>,{" "}
+                <code>Screenshot_...</code>, and{" "}
+                <code>IMG-20240512-WA0001.jpg</code> automatically.
               </p>
             </div>
           )}
@@ -166,12 +212,12 @@ export function ReviewScreen() {
                 {
                   id: "parse_filename",
                   title: "Parse date from filename",
-                  desc: "Read dates from IMG_YYYYMMDD or WhatsApp names; otherwise keep existing EXIF.",
+                  desc: "Extract dates from IMG_, PXL_, VID_, Screenshot_, and WhatsApp names; otherwise keep existing EXIF.",
                 },
                 {
                   id: "use_folder_year",
-                  title: "Keep original file dates",
-                  desc: "Copy files as-is without modifying their timestamps.",
+                  title: "Use folder year fallback",
+                  desc: "Infer the year from parent folders like 'Photos from 2022' when no sidecar exists.",
                 },
                 {
                   id: "skip",
@@ -336,7 +382,7 @@ export function ReviewScreen() {
                 </div>
                 <p className="text-xs text-[var(--text-muted)]">
                   Multiple info files could belong to the same photo, so we
-                  won&apos;t guess.
+                  won&apos;t guess without your approval.
                 </p>
               </div>
             </div>
@@ -385,12 +431,12 @@ export function ReviewScreen() {
                 {
                   id: "skip",
                   title: "Keep original file as-is (Safest)",
-                  desc: "Copy the file without changing its date or location, and flag it in the report.",
+                  desc: "Copy the file without changing its date or location.",
                 },
                 {
                   id: "use_first_match",
                   title: "Use closest match",
-                  desc: "Apply the most likely info file found in the same folder.",
+                  desc: "Apply the shortest matching sidecar found in the same folder.",
                 },
               ] as { id: AmbiguousRule; title: string; desc: string }[]
             ).map((opt) => {
@@ -414,6 +460,158 @@ export function ReviewScreen() {
                 </button>
               );
             })}
+          </div>
+        </div>
+
+        {/* Category 4: Trash / Bin & Metadata Enrichment */}
+        <div className="liquid-glass rounded-2xl p-5 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <Trash2 className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
+              <div>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-semibold">
+                    Trash / Bin & Metadata Extras
+                  </h2>
+                  <button
+                    onClick={() => toggleInfo("trash")}
+                    aria-label="More info about Trash and metadata extras"
+                    title="More info"
+                    className={`p-1 rounded-md transition-colors cursor-pointer ${
+                      openInfo.trash
+                        ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <Info className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <p className="text-xs text-[var(--text-muted)]">
+                  Filter deleted items and preserve Google Photos favorites &
+                  people tags.
+                </p>
+              </div>
+            </div>
+
+            {scanSummary.trashFilesFound > 0 && (
+              <button
+                onClick={() => toggleFiles("trash")}
+                className="matte-surface px-2.5 py-1 rounded-lg text-xs font-semibold shrink-0 cursor-pointer"
+              >
+                {scanSummary.trashFilesFound.toLocaleString()} in Trash{" "}
+                {openFiles.trash ? "▲" : "▼"}
+              </button>
+            )}
+          </div>
+
+          {openInfo.trash && (
+            <div className="matte-surface rounded-xl p-3.5 text-xs text-[var(--text-secondary)] leading-relaxed space-y-1">
+              <p>
+                Google Takeout includes items still sitting in your Google
+                Photos <code>Trash</code> / <code>Bin</code> folder. Skipping
+                them keeps deleted clutter out of your restored library.
+              </p>
+              <p className="text-[var(--text-muted)]">
+                Favorites are written as standard <code>XMP:Rating=5</code> and
+                face tags as <code>XMP:Subject</code> keywords so Lightroom,
+                Immich, and Apple Photos recognize them automatically.
+              </p>
+            </div>
+          )}
+
+          {openFiles.trash && scanSummary.trashFiles.length > 0 && (
+            <div className="matte-surface rounded-xl p-3 max-h-40 overflow-y-auto">
+              <ul className="space-y-1 text-xs font-mono text-[var(--text-secondary)]">
+                {scanSummary.trashFiles.map((file) => (
+                  <li key={file} className="truncate" title={file}>
+                    {file}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            <button
+              onClick={() =>
+                updateDecisions({
+                  skipTrash: !decisions.skipTrash,
+                  approved: false,
+                })
+              }
+              className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                decisions.skipTrash
+                  ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                  : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold flex items-center gap-1.5">
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Skip Trash / Bin
+                </span>
+                <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                  {decisions.skipTrash ? "ON" : "OFF"}
+                </span>
+              </div>
+              <div className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+                Exclude media inside Google Photos Trash/Bin folders.
+              </div>
+            </button>
+
+            <button
+              onClick={() =>
+                updateDecisions({
+                  writeFavorites: !decisions.writeFavorites,
+                  approved: false,
+                })
+              }
+              className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                decisions.writeFavorites
+                  ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                  : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold flex items-center gap-1.5">
+                  <Star className="w-3.5 h-3.5" />
+                  Preserve Favorites
+                </span>
+                <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                  {decisions.writeFavorites ? "ON" : "OFF"}
+                </span>
+              </div>
+              <div className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+                Write 5-star XMP ratings for starred Google Photos items.
+              </div>
+            </button>
+
+            <button
+              onClick={() =>
+                updateDecisions({
+                  writePeopleTags: !decisions.writePeopleTags,
+                  approved: false,
+                })
+              }
+              className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                decisions.writePeopleTags
+                  ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                  : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold flex items-center gap-1.5">
+                  <Users className="w-3.5 h-3.5" />
+                  Preserve People Tags
+                </span>
+                <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                  {decisions.writePeopleTags ? "ON" : "OFF"}
+                </span>
+              </div>
+              <div className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+                Write tagged people names as searchable XMP keywords.
+              </div>
+            </button>
           </div>
         </div>
       </div>

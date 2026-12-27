@@ -4,17 +4,23 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   FolderOutput,
+  FolderTree,
   HardDrive,
   Play,
+  Square,
   CheckCircle2,
   AlertTriangle,
   Loader2,
   ShieldCheck,
   ArrowRight,
+  Gauge,
+  Clock,
 } from "lucide-react";
 import {
   useWorkspaceStore,
   ProcessReport,
+  OutputMode,
+  AlbumMode,
 } from "../store/useWorkspaceStore";
 
 interface PreflightInfo {
@@ -27,6 +33,8 @@ interface ProcessProgress {
   total: number;
   currentFile: string;
   stage: string;
+  filesPerSec: number;
+  etaSeconds: number;
 }
 
 function formatBytes(bytes: number): string {
@@ -36,10 +44,21 @@ function formatBytes(bytes: number): string {
   return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
 }
 
+function formatEta(seconds: number): string {
+  if (seconds <= 0) return "< 1s";
+  const hrs = Math.floor(seconds / 3600);
+  const mins = Math.floor((seconds % 3600) / 60);
+  const secs = seconds % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
 export function ProcessExportScreen() {
   const {
     scanSummary,
     decisions,
+    updateDecisions,
     outputPath,
     setOutputPath,
     isProcessing,
@@ -51,6 +70,7 @@ export function ProcessExportScreen() {
 
   const [preflight, setPreflight] = useState<PreflightInfo | null>(null);
   const [progress, setProgress] = useState<ProcessProgress | null>(null);
+  const [isCancelling, setIsCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -118,6 +138,7 @@ export function ProcessExportScreen() {
     setError(null);
     setProgress(null);
     setProcessReport(null);
+    setIsCancelling(false);
     setIsProcessing(true);
 
     try {
@@ -128,6 +149,11 @@ export function ProcessExportScreen() {
           missingDateRule: decisions.missingDateRule,
           duplicateRule: decisions.duplicateRule,
           ambiguousRule: decisions.ambiguousRule,
+          skipTrash: decisions.skipTrash,
+          writeFavorites: decisions.writeFavorites,
+          writePeopleTags: decisions.writePeopleTags,
+          outputMode: decisions.outputMode,
+          albumMode: decisions.albumMode,
         },
       });
       setProcessReport(report);
@@ -135,6 +161,17 @@ export function ProcessExportScreen() {
       setError(typeof err === "string" ? err : "Export failed.");
     } finally {
       setIsProcessing(false);
+      setIsCancelling(false);
+    }
+  }
+
+  async function handleCancelExport() {
+    if (!isProcessing || isCancelling) return;
+    setIsCancelling(true);
+    try {
+      await invoke("cancel_export");
+    } catch {
+      // ignore
     }
   }
 
@@ -143,8 +180,12 @@ export function ProcessExportScreen() {
       ? Math.round((progress.current / progress.total) * 100)
       : 0;
 
-  const footerHint = isProcessing
-    ? "Export in progress. Please keep the app open until finished."
+  const footerHint = isCancelling
+    ? "Stopping ExifTool workers safely..."
+    : isProcessing
+    ? "Export in progress. You can cancel safely at any time."
+    : processReport?.cancelled
+    ? "Export stopped early. Files already copied remain intact in the destination folder."
     : processReport
     ? "Export complete. Open Reports to inspect the full verification summary."
     : !outputPath
@@ -155,14 +196,15 @@ export function ProcessExportScreen() {
 
   return (
     <div className="w-full flex-1 flex flex-col justify-between gap-6">
-      <div className="space-y-6">
+      <div className="space-y-5">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">
             Process & Export
           </h1>
           <p className="text-sm text-[var(--text-secondary)] mt-1">
-            Choose a destination folder, verify disk space, and export your
-            restored library. Your original Takeout folder stays read-only.
+            Choose a destination folder and layout, verify disk space, and
+            export your restored library. Your original Takeout folder stays
+            read-only.
           </p>
         </div>
 
@@ -212,8 +254,8 @@ export function ProcessExportScreen() {
                   <div className="font-semibold">ExifTool metadata engine</div>
                   <div className="text-[var(--text-muted)]">
                     {preflight.exiftoolAvailable
-                      ? "Detected — EXIF dates & GPS will be embedded"
-                      : "Not found in PATH — files will copy without EXIF writes"}
+                      ? "Detected — parallel workers ready for EXIF, GPS & video tags"
+                      : "Not found — files will copy without EXIF writes"}
                   </div>
                 </div>
                 {preflight.exiftoolAvailable ? (
@@ -233,24 +275,142 @@ export function ProcessExportScreen() {
           )}
         </div>
 
+        {/* Output Library Organization */}
+        <div className="liquid-glass rounded-2xl p-5 space-y-4">
+          <div className="flex items-center gap-2 text-sm font-semibold">
+            <FolderTree className="w-4 h-4 text-[var(--text-secondary)]" />
+            <span>Output library organization</span>
+          </div>
+
+          <div className="space-y-3">
+            <div>
+              <div className="text-xs font-medium text-[var(--text-muted)] mb-2">
+                Folder structure
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                {(
+                  [
+                    {
+                      id: "preserve",
+                      title: "Preserve Takeout folders",
+                      desc: "Keep the original Google Takeout folder structure intact.",
+                    },
+                    {
+                      id: "year_month",
+                      title: "Organize by YYYY/MM",
+                      desc: "Sort chronologically into Year/Month folders + Unknown Date/.",
+                    },
+                    {
+                      id: "flat",
+                      title: "Flat export",
+                      desc: "Place all media in one folder with safe collision renaming.",
+                    },
+                  ] as { id: OutputMode; title: string; desc: string }[]
+                ).map((opt) => {
+                  const active = decisions.outputMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      disabled={isProcessing}
+                      onClick={() => updateDecisions({ outputMode: opt.id })}
+                      className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer disabled:opacity-50 ${
+                        active
+                          ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                          : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">{opt.title}</div>
+                      <div className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+                        {opt.desc}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <div className="text-xs font-medium text-[var(--text-muted)] mb-2">
+                Album handling
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                {(
+                  [
+                    {
+                      id: "keep_separate",
+                      title: "Keep albums separate",
+                      desc: "Store album items in Albums/<Name> (or original folder).",
+                    },
+                    {
+                      id: "merge",
+                      title: "Merge into timeline",
+                      desc: "Sort album photos into YYYY/MM or flat output with everything else.",
+                    },
+                    {
+                      id: "skip_albums",
+                      title: "Skip album folders",
+                      desc: "Export only main timeline folders and omit album copies.",
+                    },
+                  ] as { id: AlbumMode; title: string; desc: string }[]
+                ).map((opt) => {
+                  const active = decisions.albumMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      disabled={isProcessing}
+                      onClick={() => updateDecisions({ albumMode: opt.id })}
+                      className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer disabled:opacity-50 ${
+                        active
+                          ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                          : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">{opt.title}</div>
+                      <div className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+                        {opt.desc}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+
         {/* Live Progress (ONLY shown while actively processing) */}
         {isProcessing && progress && (
           <div className="liquid-glass rounded-2xl p-5 space-y-3">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium">{progress.stage}</span>
+            <div className="flex items-center justify-between gap-4 text-xs">
+              <span className="font-medium">
+                {isCancelling ? "Stopping workers..." : progress.stage}
+              </span>
               <span className="text-[var(--text-secondary)]">
                 {progress.current.toLocaleString()} /{" "}
                 {progress.total.toLocaleString()} ({pct}%)
               </span>
             </div>
+
             <div className="w-full h-2 rounded-full bg-[var(--border-hairline)] overflow-hidden">
               <div
                 className="h-full bg-[var(--accent)] transition-all duration-150"
                 style={{ width: `${pct}%` }}
               />
             </div>
-            <div className="text-xs font-mono text-[var(--text-muted)] truncate">
-              {progress.currentFile}
+
+            <div className="flex items-center justify-between gap-4 text-xs text-[var(--text-muted)]">
+              <div className="font-mono truncate">{progress.currentFile}</div>
+              {progress.filesPerSec > 0 && (
+                <div className="flex items-center gap-3 shrink-0">
+                  <span className="inline-flex items-center gap-1">
+                    <Gauge className="w-3.5 h-3.5" />
+                    {progress.filesPerSec.toFixed(1)} files/s
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <Clock className="w-3.5 h-3.5" />
+                    ETA {formatEta(progress.etaSeconds)}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -259,8 +419,17 @@ export function ProcessExportScreen() {
         {processReport && !isProcessing && (
           <div className="liquid-glass rounded-2xl p-5 space-y-4">
             <div className="flex items-center gap-2 text-sm font-semibold">
-              <CheckCircle2 className="w-4 h-4 text-[var(--accent)]" />
-              <span>Export complete</span>
+              {processReport.cancelled ? (
+                <>
+                  <AlertTriangle className="w-4 h-4 text-amber-400" />
+                  <span>Export cancelled</span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="w-4 h-4 text-[var(--accent)]" />
+                  <span>Export complete</span>
+                </>
+              )}
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -291,33 +460,46 @@ export function ProcessExportScreen() {
       <div className="flex items-center justify-between gap-4 pt-4 border-t border-[var(--border-hairline)]">
         <span className="text-xs text-[var(--text-muted)]">{footerHint}</span>
 
-        {processReport && !isProcessing ? (
-          <button
-            onClick={() => setActiveNav("reports")}
-            className="px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90 flex items-center gap-2 cursor-pointer shrink-0"
-          >
-            <span>Continue to Reports</span>
-            <ArrowRight className="w-4 h-4" />
-          </button>
-        ) : (
-          <button
-            onClick={handleStartExport}
-            disabled={!canStart}
-            className="px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] flex items-center gap-2 cursor-pointer disabled:opacity-40 shrink-0"
-          >
-            {isProcessing ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Processing...
-              </>
-            ) : (
-              <>
-                <Play className="w-4 h-4" />
-                Start processing
-              </>
-            )}
-          </button>
-        )}
+        <div className="flex items-center gap-2.5 shrink-0">
+          {isProcessing && (
+            <button
+              onClick={handleCancelExport}
+              disabled={isCancelling}
+              className="px-4 py-2.5 rounded-xl text-sm font-medium border border-red-400/40 text-red-400 hover:bg-red-500/10 flex items-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <Square className="w-3.5 h-3.5 fill-current" />
+              <span>{isCancelling ? "Cancelling..." : "Cancel"}</span>
+            </button>
+          )}
+
+          {processReport && !isProcessing ? (
+            <button
+              onClick={() => setActiveNav("reports")}
+              className="px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90 flex items-center gap-2 cursor-pointer"
+            >
+              <span>Continue to Reports</span>
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          ) : (
+            <button
+              onClick={handleStartExport}
+              disabled={!canStart}
+              className="px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] flex items-center gap-2 cursor-pointer disabled:opacity-40"
+            >
+              {isProcessing ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Processing...
+                </>
+              ) : (
+                <>
+                  <Play className="w-4 h-4" />
+                  Start processing
+                </>
+              )}
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

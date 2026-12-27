@@ -4,6 +4,7 @@ mod matcher;
 mod models;
 mod processor;
 mod scanner;
+mod dates;
 
 use models::{PreflightInfo, ProcessReport, ReviewDecisions, ScanSummary};
 
@@ -35,21 +36,9 @@ async fn start_export(
     .map_err(|e| format!("Export task failed: {}", e))?
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![
-            scan_takeout,
-            check_preflight,
-            start_export,
-            open_folder,
-            open_url,
-            updater::check_for_update,
-            updater::install_update
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+#[tauri::command]
+fn cancel_export() {
+    processor::request_cancel();
 }
 
 #[tauri::command]
@@ -71,4 +60,22 @@ fn open_url(url: String) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Failed to open URL: {}", e))?;
     Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            scan_takeout,
+            check_preflight,
+            start_export,
+            cancel_export,
+            open_folder,
+            open_url,
+            updater::check_for_update,
+            updater::install_update
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
 }

@@ -1,5 +1,17 @@
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_output_mode() -> String {
+    "preserve".to_string()
+}
+
+fn default_album_mode() -> String {
+    "keep_separate".to_string()
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanSummary {
@@ -14,9 +26,13 @@ pub struct ScanSummary {
     pub missing_dates: u64,
     pub possible_duplicates: u64,
     pub ambiguous_matches: u64,
+    pub trash_files_found: u64,
+    pub existing_exif_count: u64,
     pub missing_files: Vec<String>,
     pub duplicate_files: Vec<String>,
     pub ambiguous_files: Vec<String>,
+    pub trash_files: Vec<String>,
+    pub existing_exif_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -25,6 +41,16 @@ pub struct ReviewDecisions {
     pub missing_date_rule: String,
     pub duplicate_rule: String,
     pub ambiguous_rule: String,
+    #[serde(default = "default_true")]
+    pub skip_trash: bool,
+    #[serde(default = "default_true")]
+    pub write_favorites: bool,
+    #[serde(default = "default_true")]
+    pub write_people_tags: bool,
+    #[serde(default = "default_output_mode")]
+    pub output_mode: String,
+    #[serde(default = "default_album_mode")]
+    pub album_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +67,8 @@ pub struct ProcessProgress {
     pub total: u64,
     pub current_file: String,
     pub stage: String,
+    pub files_per_sec: f64,
+    pub eta_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,5 +85,6 @@ pub struct ProcessReport {
     pub exported_count: u64,
     pub metadata_written: u64,
     pub skipped_count: u64,
+    pub cancelled: bool,
     pub errors: Vec<ProcessErrorItem>,
 }
