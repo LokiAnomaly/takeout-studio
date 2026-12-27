@@ -1,16 +1,28 @@
-mod updater;
+mod archive;
+mod dates;
 mod dedup;
 mod matcher;
 mod models;
 mod processor;
 mod scanner;
-mod dates;
+mod updater;
+
+#[cfg(test)] mod tests;
 
 use models::{PreflightInfo, ProcessReport, ReviewDecisions, ScanSummary};
 
 #[tauri::command]
-async fn scan_takeout(path: String) -> Result<ScanSummary, String> {
-    tauri::async_runtime::spawn_blocking(move || scanner::scan_directory(&path))
+async fn scan_takeout(
+    path: Option<String>,
+    paths: Option<Vec<String>>,
+) -> Result<ScanSummary, String> {
+    let resolved: Vec<String> = match (paths, path) {
+        (Some(list), _) if !list.is_empty() => list,
+        (_, Some(single)) if !single.trim().is_empty() => vec![single],
+        _ => return Err("No folder or ZIP archive provided.".into()),
+    };
+
+    tauri::async_runtime::spawn_blocking(move || scanner::scan_sources(&resolved))
         .await
         .map_err(|e| format!("Scanner task failed: {}", e))?
 }
@@ -25,12 +37,19 @@ async fn check_preflight(output_path: String) -> Result<PreflightInfo, String> {
 #[tauri::command]
 async fn start_export(
     app: tauri::AppHandle,
-    source_path: String,
+    source_path: Option<String>,
+    source_paths: Option<Vec<String>>,
     output_path: String,
     decisions: ReviewDecisions,
 ) -> Result<ProcessReport, String> {
+    let resolved: Vec<String> = match (source_paths, source_path) {
+        (Some(list), _) if !list.is_empty() => list,
+        (_, Some(single)) if !single.trim().is_empty() => vec![single],
+        _ => return Err("No source folder or ZIP archive provided.".into()),
+    };
+
     tauri::async_runtime::spawn_blocking(move || {
-        processor::run_export(&app, &source_path, &output_path, &decisions)
+        processor::run_export_sources(&app, &resolved, &output_path, &decisions)
     })
     .await
     .map_err(|e| format!("Export task failed: {}", e))?

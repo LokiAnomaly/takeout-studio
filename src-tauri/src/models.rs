@@ -12,10 +12,16 @@ fn default_album_mode() -> String {
     "keep_separate".to_string()
 }
 
+fn default_suspicious_date_rule() -> String {
+    "keep_as_is".to_string()
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanSummary {
     pub source_path: String,
+    pub source_paths: Vec<String>,
+    pub is_zip_archive: bool,
     pub total_bytes: u64,
     pub photos_found: u64,
     pub videos_found: u64,
@@ -28,11 +34,17 @@ pub struct ScanSummary {
     pub ambiguous_matches: u64,
     pub trash_files_found: u64,
     pub existing_exif_count: u64,
+    pub corrupted_files_found: u64,
+    pub suspicious_dates_found: u64,
+    pub wrong_extensions_found: u64,
     pub missing_files: Vec<String>,
     pub duplicate_files: Vec<String>,
     pub ambiguous_files: Vec<String>,
     pub trash_files: Vec<String>,
     pub existing_exif_files: Vec<String>,
+    pub corrupted_files: Vec<String>,
+    pub suspicious_date_files: Vec<String>,
+    pub wrong_extension_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,6 +63,12 @@ pub struct ReviewDecisions {
     pub output_mode: String,
     #[serde(default = "default_album_mode")]
     pub album_mode: String,
+    #[serde(default = "default_true")]
+    pub fix_wrong_extensions: bool,
+    #[serde(default = "default_true")]
+    pub skip_corrupted: bool,
+    #[serde(default = "default_suspicious_date_rule")]
+    pub suspicious_date_rule: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

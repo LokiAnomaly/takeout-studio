@@ -1,13 +1,42 @@
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
 use exif::{In, Reader, Tag};
 use regex::Regex;
+use serde::Deserialize;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Cursor};
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Checks if an image file already contains a valid embedded EXIF capture date.
-/// Reads only the EXIF header in pure Rust (no ExifTool process required).
+/// Checks if an in-memory image header already contains a valid embedded EXIF capture date.
+/// Works identically for both disk files and ZIP entries without spawning ExifTool.
+pub fn has_embedded_exif_date_from_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut cursor = Cursor::new(bytes);
+    let exif_data = match Reader::new().read_from_container(&mut cursor) {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+
+    for tag in &[Tag::DateTimeOriginal, Tag::DateTimeDigitized, Tag::DateTime] {
+        if let Some(field) = exif_data.get_field(*tag, In::PRIMARY) {
+            let val = field.display_value().to_string();
+            let trimmed = val.trim().trim_matches('"');
+            if trimmed.len() >= 10
+                && !trimmed.starts_with("0000")
+                && !trimmed.starts_with("1970:01:01")
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Checks if an image file on disk already contains a valid embedded EXIF capture date.
+#[allow(dead_code)]
 pub fn has_embedded_exif_date(path: &Path) -> bool {
     let file = match File::open(path) {
         Ok(f) => f,
@@ -35,6 +64,47 @@ pub fn has_embedded_exif_date(path: &Path) -> bool {
     false
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuickSidecarTs {
+    timestamp: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuickSidecar {
+    photo_taken_time: Option<QuickSidecarTs>,
+    creation_time: Option<QuickSidecarTs>,
+}
+
+/// Quickly extracts the primary Unix timestamp from a Google Takeout JSON sidecar string.
+pub fn extract_sidecar_timestamp(json_str: &str) -> Option<i64> {
+    let parsed: QuickSidecar = serde_json::from_str(json_str).ok()?;
+    let raw = parsed
+        .photo_taken_time
+        .and_then(|t| t.timestamp)
+        .or_else(|| parsed.creation_time.and_then(|t| t.timestamp))?;
+    raw.trim().parse::<i64>().ok()
+}
+
+/// Flags Unix epoch (1970), pre-1975 camera reset dates, or future timestamps (> current year + 1).
+pub fn check_suspicious_unix_timestamp(secs: i64) -> Option<String> {
+    if secs <= 86_400 {
+        return Some("Unix epoch (1970) or zero timestamp".into());
+    }
+    let dt = DateTime::from_timestamp(secs, 0)?;
+    let year = dt.year();
+    let max_valid_year = Utc::now().year() + 1;
+
+    if year < 1975 {
+        return Some(format!("Suspiciously old date (year {})", year));
+    }
+    if year > max_valid_year {
+        return Some(format!("Future timestamp (year {})", year));
+    }
+    None
+}
+
 struct FilenamePatterns {
     full_compact: Regex,
     full_separated: Regex,
@@ -46,27 +116,22 @@ struct FilenamePatterns {
 fn patterns() -> &'static FilenamePatterns {
     static PATTERNS: OnceLock<FilenamePatterns> = OnceLock::new();
     PATTERNS.get_or_init(|| FilenamePatterns {
-        // IMG_20230715_143022, PXL_20230715_143022123, VID_20230715_143022, Screenshot_20230715-143022
         full_compact: Regex::new(
             r"(?:^|[^0-9])(199\d|20[0-3]\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[_-]([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?:[^0-9]|$)",
         )
         .unwrap(),
-        // 2023-07-15_14-30-22, Screenshot_2023-07-15-14-30-22, 2023-07-15 14.30.22
         full_separated: Regex::new(
             r"(?:^|[^0-9])(199\d|20[0-3]\d)[-_](0[1-9]|1[0-2])[-_](0[1-9]|[12]\d|3[01])[_ \-T]([01]\d|2[0-3])[:.\-]([0-5]\d)[:.\-]([0-5]\d)(?:[^0-9]|$)",
         )
         .unwrap(),
-        // WhatsApp: IMG-20230715-WA0012.jpg, VID-20230715-WA0003.mp4
         whatsapp: Regex::new(
             r"(?i)(?:IMG|VID|PTT|AUD)[-_](199\d|20[0-3]\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[-_]WA\d+",
         )
         .unwrap(),
-        // Generic date-only: 2023-07-15 or 20230715
         date_only: Regex::new(
             r"(?:^|[^0-9])(199\d|20[0-3]\d)[-_]?(0[1-9]|1[0-2])[-_]?(0[1-9]|[12]\d|3[01])(?:[^0-9]|$)",
         )
         .unwrap(),
-        // Folder year: "Photos from 2023" or standalone "2023"
         folder_year: Regex::new(r"(?i)(?:^photos from\s+|^)(199\d|20[0-3]\d)$").unwrap(),
     })
 }

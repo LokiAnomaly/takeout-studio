@@ -1,6 +1,6 @@
 [package]
 name = "takeout-studio"
-version = "0.2.0"
+version = "0.3.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -31,6 +31,8 @@ semver = "1"
 chrono = "0.4"
 regex = "1"
 kamadak-exif = "0.5"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+infer = "0.16"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
