@@ -210,7 +210,8 @@ flowchart TB
     Processor --> Archive
     Processor --> Matcher
     Processor --> Dates
-    Processor <-->|stdin / stdout| Exif
+    Processor -->|stdin| Exif
+    Exif -->|stdout| Processor
     Processor -->|emit| Events
     Events --> UI
 ```
