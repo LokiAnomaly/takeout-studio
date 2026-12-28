@@ -11,15 +11,24 @@ import {
   Camera,
   Star,
   Users,
+  FileWarning,
+  ShieldAlert,
 } from "lucide-react";
 import {
   useWorkspaceStore,
   MissingDateRule,
   DuplicateRule,
   AmbiguousRule,
+  SuspiciousDateRule,
 } from "../store/useWorkspaceStore";
 
-type InfoSection = "missing" | "duplicates" | "ambiguous" | "trash";
+type InfoSection =
+  | "missing"
+  | "duplicates"
+  | "ambiguous"
+  | "trash"
+  | "extensions"
+  | "audit";
 
 export function ReviewScreen() {
   const { scanSummary, decisions, updateDecisions, setActiveNav } =
@@ -30,6 +39,8 @@ export function ReviewScreen() {
     duplicates: false,
     ambiguous: false,
     trash: false,
+    extensions: false,
+    audit: false,
   });
 
   const [openFiles, setOpenFiles] = useState<Record<InfoSection, boolean>>({
@@ -37,6 +48,8 @@ export function ReviewScreen() {
     duplicates: false,
     ambiguous: false,
     trash: false,
+    extensions: false,
+    audit: false,
   });
 
   const [showExifFiles, setShowExifFiles] = useState(false);
@@ -59,8 +72,8 @@ export function ReviewScreen() {
           Nothing to review yet
         </h1>
         <p className="text-sm text-[var(--text-secondary)]">
-          Import and analyze a Google Photos Takeout folder first to inspect
-          missing metadata, duplicates, and uncertain matches.
+          Import and analyze a Google Photos Takeout folder or ZIP archive first
+          to inspect missing metadata, duplicates, and audit findings.
         </p>
         <button
           onClick={() => setActiveNav("import")}
@@ -77,6 +90,9 @@ export function ReviewScreen() {
     setActiveNav("process");
   }
 
+  const totalAuditItems =
+    scanSummary.corruptedFilesFound + scanSummary.suspiciousDatesFound;
+
   return (
     <div className="w-full flex-1 flex flex-col justify-between gap-6">
       <div className="space-y-5">
@@ -86,9 +102,9 @@ export function ReviewScreen() {
               Review & Resolution Rules
             </h1>
             <p className="text-sm text-[var(--text-secondary)] mt-1">
-              Choose how Takeout Studio should handle flagged items and metadata
-              enrichment during export. Your original Takeout folder remains
-              untouched.
+              Choose how Takeout Studio should handle flagged items, file
+              repairs, and metadata enrichment during export. Your sources
+              remain untouched.
             </p>
           </div>
 
@@ -182,8 +198,7 @@ export function ReviewScreen() {
                 separate{" "}
                 <code className="text-[var(--text-primary)]">.json</code> files.
                 Sometimes a photo is exported without its sidecar—often
-                screenshots, WhatsApp images, or files split across different
-                Takeout ZIPs.
+                screenshots or WhatsApp images.
               </p>
               <p className="text-[var(--text-muted)]">
                 Parsing from filename recovers dates from patterns like{" "}
@@ -276,7 +291,8 @@ export function ReviewScreen() {
                   </button>
                 </div>
                 <p className="text-xs text-[var(--text-muted)]">
-                  Identical copies found across your year folders and albums.
+                  Identical copies found across your year folders, albums, and
+                  ZIP parts.
                 </p>
               </div>
             </div>
@@ -463,7 +479,280 @@ export function ReviewScreen() {
           </div>
         </div>
 
-        {/* Category 4: Trash / Bin & Metadata Enrichment */}
+        {/* Category 4: Wrong File Extensions (Magic-Byte Detection) */}
+        <div className="liquid-glass rounded-2xl p-5 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <FileWarning className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
+              <div>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-semibold">
+                    Wrong file extensions
+                  </h2>
+                  <button
+                    onClick={() => toggleInfo("extensions")}
+                    aria-label="More info about wrong file extensions"
+                    title="Why does this happen?"
+                    className={`p-1 rounded-md transition-colors cursor-pointer ${
+                      openInfo.extensions
+                        ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <Info className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <p className="text-xs text-[var(--text-muted)]">
+                  Files whose real header format disagrees with their filename
+                  extension (e.g., PNG or HEIC saved as .JPG).
+                </p>
+              </div>
+            </div>
+
+            <button
+              onClick={() => toggleFiles("extensions")}
+              disabled={scanSummary.wrongExtensionFiles.length === 0}
+              className="matte-surface px-2.5 py-1 rounded-lg text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              {scanSummary.wrongExtensionsFound.toLocaleString()} items{" "}
+              {scanSummary.wrongExtensionFiles.length > 0 &&
+                (openFiles.extensions ? "▲" : "▼")}
+            </button>
+          </div>
+
+          {openInfo.extensions && (
+            <div className="matte-surface rounded-xl p-3.5 text-xs text-[var(--text-secondary)] leading-relaxed space-y-1">
+              <p>
+                Messaging apps and older Google Photos exports frequently save
+                PNG, WebP, or HEIC images with a <code>.jpg</code> extension, or
+                MP4 videos as <code>.mov</code>.
+              </p>
+              <p className="text-[var(--text-muted)]">
+                ExifTool refuses to write EXIF metadata when the extension does
+                not match the binary header. Auto-fixing renames exported copies
+                to their true extension before writing metadata.
+              </p>
+            </div>
+          )}
+
+          {openFiles.extensions &&
+            scanSummary.wrongExtensionFiles.length > 0 && (
+              <div className="matte-surface rounded-xl p-3 max-h-48 overflow-y-auto">
+                <ul className="space-y-1 text-xs font-mono text-[var(--text-secondary)]">
+                  {scanSummary.wrongExtensionFiles.map((file) => (
+                    <li key={file} className="truncate" title={file}>
+                      {file}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            <button
+              onClick={() =>
+                updateDecisions({ fixWrongExtensions: true, approved: false })
+              }
+              className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                decisions.fixWrongExtensions
+                  ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                  : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+              }`}
+            >
+              <div className="text-xs font-semibold">
+                Auto-fix mismatched extensions (Recommended)
+              </div>
+              <div className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+                Rename exported copies to match their real file header so
+                ExifTool writes metadata cleanly.
+              </div>
+            </button>
+
+            <button
+              onClick={() =>
+                updateDecisions({ fixWrongExtensions: false, approved: false })
+              }
+              className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                !decisions.fixWrongExtensions
+                  ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                  : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+              }`}
+            >
+              <div className="text-xs font-semibold">
+                Keep original filenames
+              </div>
+              <div className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+                Leave extensions unchanged (ExifTool may skip writing metadata
+                to mismatched files).
+              </div>
+            </button>
+          </div>
+        </div>
+
+        {/* Category 5: Corrupted Files & Suspicious Dates */}
+        <div className="liquid-glass rounded-2xl p-5 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <ShieldAlert className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
+              <div>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-semibold">
+                    Corrupted files & suspicious timestamps
+                  </h2>
+                  <button
+                    onClick={() => toggleInfo("audit")}
+                    aria-label="More info about corrupted files and suspicious dates"
+                    title="What is audited?"
+                    className={`p-1 rounded-md transition-colors cursor-pointer ${
+                      openInfo.audit
+                        ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <Info className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <p className="text-xs text-[var(--text-muted)]">
+                  Detects 0-byte/unreadable files and impossible timestamps
+                  (Unix epoch 1970 or future years).
+                </p>
+              </div>
+            </div>
+
+            <button
+              onClick={() => toggleFiles("audit")}
+              disabled={totalAuditItems === 0}
+              className="matte-surface px-2.5 py-1 rounded-lg text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              {totalAuditItems.toLocaleString()} flagged{" "}
+              {totalAuditItems > 0 && (openFiles.audit ? "▲" : "▼")}
+            </button>
+          </div>
+
+          {openInfo.audit && (
+            <div className="matte-surface rounded-xl p-3.5 text-xs text-[var(--text-secondary)] leading-relaxed space-y-1">
+              <p>
+                Broken downloads can leave behind 0-byte media files, and camera
+                clock resets sometimes produce <code>1970-01-01</code> or future
+                timestamps (e.g., year <code>2099</code>) inside JSON sidecars.
+              </p>
+              <p className="text-[var(--text-muted)]">
+                Choosing <strong>Fallback to filename</strong> replaces
+                suspicious sidecar dates with the filename or folder year when
+                available.
+              </p>
+            </div>
+          )}
+
+          {openFiles.audit && totalAuditItems > 0 && (
+            <div className="matte-surface rounded-xl p-3 max-h-48 overflow-y-auto space-y-3">
+              {scanSummary.corruptedFiles.length > 0 && (
+                <div>
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-1">
+                    Corrupted / 0-byte ({scanSummary.corruptedFilesFound})
+                  </div>
+                  <ul className="space-y-1 text-xs font-mono text-[var(--text-secondary)]">
+                    {scanSummary.corruptedFiles.map((file) => (
+                      <li key={file} className="truncate" title={file}>
+                        {file}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {scanSummary.suspiciousDateFiles.length > 0 && (
+                <div>
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mb-1">
+                    Suspicious timestamps ({scanSummary.suspiciousDatesFound})
+                  </div>
+                  <ul className="space-y-1 text-xs font-mono text-[var(--text-secondary)]">
+                    {scanSummary.suspiciousDateFiles.map((file) => (
+                      <li key={file} className="truncate" title={file}>
+                        {file}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="space-y-2.5">
+            <button
+              onClick={() =>
+                updateDecisions({
+                  skipCorrupted: !decisions.skipCorrupted,
+                  approved: false,
+                })
+              }
+              className={`w-full text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                decisions.skipCorrupted
+                  ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                  : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold">
+                  Skip 0-byte & unreadable corrupted files
+                </span>
+                <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                  {decisions.skipCorrupted ? "ON" : "OFF"}
+                </span>
+              </div>
+              <div className="text-xs text-[var(--text-muted)] mt-1">
+                Prevents empty or broken files from polluting your exported
+                library.
+              </div>
+            </button>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              {(
+                [
+                  {
+                    id: "keep_as_is",
+                    title: "Don't stamp suspicious dates",
+                    desc: "Copy the file without writing 1970 or future timestamps (Safest).",
+                  },
+                  {
+                    id: "fallback_filename",
+                    title: "Fallback to filename / folder",
+                    desc: "Replace suspicious JSON dates using the filename or folder year.",
+                  },
+                  {
+                    id: "write_anyway",
+                    title: "Write JSON timestamp anyway",
+                    desc: "Trust the Google Takeout JSON timestamp even if it looks unusual.",
+                  },
+                ] as { id: SuspiciousDateRule; title: string; desc: string }[]
+              ).map((opt) => {
+                const active = decisions.suspiciousDateRule === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    onClick={() =>
+                      updateDecisions({
+                        suspiciousDateRule: opt.id,
+                        approved: false,
+                      })
+                    }
+                    className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                      active
+                        ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                        : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">{opt.title}</div>
+                    <div className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
+                      {opt.desc}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Category 6: Trash / Bin & Metadata Enrichment */}
         <div className="liquid-glass rounded-2xl p-5 space-y-4">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">

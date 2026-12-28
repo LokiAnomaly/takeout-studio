@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/processing-100%25%20Offline-111111?style=flat-square" alt="100% Offline" />
     <img src="https://img.shields.io/badge/License-MIT-111111?style=flat-square" alt="MIT License" />
     <a href="https://github.com/nuweshhh/takeout-studio/actions/workflows/ci.yml">
-      <img src="https://github.com/nuweshhh/takeout-studio/actions/workflows/ci.yml/badge.svg" alt="CI" />
+      <img src="https://img.shields.io/github/actions/workflow/status/nuweshhh/takeout-studio/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" />
     </a>
   </p>
 

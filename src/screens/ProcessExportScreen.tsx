@@ -141,9 +141,14 @@ export function ProcessExportScreen() {
     setIsCancelling(false);
     setIsProcessing(true);
 
+    const sources =
+      scanSummary.sourcePaths && scanSummary.sourcePaths.length > 0
+        ? scanSummary.sourcePaths
+        : [scanSummary.sourcePath];
+
     try {
       const report = await invoke<ProcessReport>("start_export", {
-        sourcePath: scanSummary.sourcePath,
+        sourcePaths: sources,
         outputPath,
         decisions: {
           missingDateRule: decisions.missingDateRule,
@@ -154,6 +159,9 @@ export function ProcessExportScreen() {
           writePeopleTags: decisions.writePeopleTags,
           outputMode: decisions.outputMode,
           albumMode: decisions.albumMode,
+          fixWrongExtensions: decisions.fixWrongExtensions,
+          skipCorrupted: decisions.skipCorrupted,
+          suspiciousDateRule: decisions.suspiciousDateRule,
         },
       });
       setProcessReport(report);
@@ -203,8 +211,7 @@ export function ProcessExportScreen() {
           </h1>
           <p className="text-sm text-[var(--text-secondary)] mt-1">
             Choose a destination folder and layout, verify disk space, and
-            export your restored library. Your original Takeout folder stays
-            read-only.
+            export your restored library. Your source archives stay read-only.
           </p>
         </div>
 

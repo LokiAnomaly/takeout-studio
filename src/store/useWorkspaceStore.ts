@@ -16,6 +16,10 @@ export type DuplicateRule = "keep_first" | "keep_all";
 export type AmbiguousRule = "skip" | "use_first_match";
 export type OutputMode = "preserve" | "year_month" | "flat";
 export type AlbumMode = "keep_separate" | "merge" | "skip_albums";
+export type SuspiciousDateRule =
+  | "keep_as_is"
+  | "fallback_filename"
+  | "write_anyway";
 
 export interface ReviewDecisions {
   missingDateRule: MissingDateRule;
@@ -26,16 +30,16 @@ export interface ReviewDecisions {
   writePeopleTags: boolean;
   outputMode: OutputMode;
   albumMode: AlbumMode;
+  fixWrongExtensions: boolean;
+  skipCorrupted: boolean;
+  suspiciousDateRule: SuspiciousDateRule;
   approved: boolean;
 }
 
 export interface ScanSummary {
-  missingFiles: string[];
-  duplicateFiles: string[];
-  ambiguousFiles: string[];
-  trashFiles: string[];
-  existingExifFiles: string[];
   sourcePath: string;
+  sourcePaths: string[];
+  isZipArchive: boolean;
   totalBytes: number;
   photosFound: number;
   videosFound: number;
@@ -48,6 +52,17 @@ export interface ScanSummary {
   ambiguousMatches: number;
   trashFilesFound: number;
   existingExifCount: number;
+  corruptedFilesFound: number;
+  suspiciousDatesFound: number;
+  wrongExtensionsFound: number;
+  missingFiles: string[];
+  duplicateFiles: string[];
+  ambiguousFiles: string[];
+  trashFiles: string[];
+  existingExifFiles: string[];
+  corruptedFiles: string[];
+  suspiciousDateFiles: string[];
+  wrongExtensionFiles: string[];
 }
 
 export interface ProcessErrorItem {
@@ -117,6 +132,9 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
     writePeopleTags: true,
     outputMode: "preserve",
     albumMode: "keep_separate",
+    fixWrongExtensions: true,
+    skipCorrupted: true,
+    suspiciousDateRule: "keep_as_is",
     approved: false,
   },
   autoCheckUpdates: localStorage.getItem("ts_auto_check_updates") !== "false",
