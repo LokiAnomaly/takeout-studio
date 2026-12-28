@@ -1,14 +1,20 @@
 use jwalk::WalkDir;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
+
+const IO_BUF_CAPACITY: usize = 256 * 1024; // 256 KB buffered I/O
 
 #[derive(Debug, Clone)]
 pub enum EntrySource {
     Disk(PathBuf),
-    Zip { zip_path: PathBuf, entry_name: String },
+    Zip {
+        zip_path: PathBuf,
+        entry_name: String,
+        entry_index: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -20,7 +26,7 @@ pub struct ArchiveEntry {
     pub source: EntrySource,
 }
 
-pub type ZipCache = HashMap<PathBuf, ZipArchive<File>>;
+pub type ZipCache = HashMap<PathBuf, ZipArchive<BufReader<File>>>;
 
 impl ArchiveEntry {
     pub fn display_path(&self) -> String {
@@ -29,6 +35,7 @@ impl ArchiveEntry {
             EntrySource::Zip {
                 zip_path,
                 entry_name,
+                ..
             } => {
                 let zip_name = zip_path
                     .file_name()
@@ -45,17 +52,25 @@ impl ArchiveEntry {
                 let mut f = File::open(p)?;
                 let cap = max_bytes.min(self.size as usize);
                 let mut buf = vec![0u8; cap];
-                let n = f.read(&mut buf)?;
-                buf.truncate(n);
+                let mut total = 0;
+                while total < cap {
+                    let n = f.read(&mut buf[total..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                buf.truncate(total);
                 Ok(buf)
             }
             EntrySource::Zip {
                 zip_path,
-                entry_name,
+                entry_index,
+                ..
             } => {
                 let archive = get_or_open_zip(cache, zip_path)?;
                 let mut entry = archive
-                    .by_name(entry_name)
+                    .by_index(*entry_index)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 let cap = max_bytes.min(self.size as usize);
                 let mut buf = vec![0u8; cap];
@@ -78,11 +93,12 @@ impl ArchiveEntry {
             EntrySource::Disk(p) => fs::read_to_string(p),
             EntrySource::Zip {
                 zip_path,
-                entry_name,
+                entry_index,
+                ..
             } => {
                 let archive = get_or_open_zip(cache, zip_path)?;
                 let mut entry = archive
-                    .by_name(entry_name)
+                    .by_index(*entry_index)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 let mut s = String::new();
                 entry.read_to_string(&mut s)?;
@@ -98,7 +114,7 @@ impl ArchiveEntry {
         match &self.source {
             EntrySource::Disk(p) => {
                 let file = File::open(p).ok()?;
-                let mut reader = BufReader::new(file);
+                let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
                 loop {
                     let n = reader.read(&mut buf).ok()?;
                     if n == 0 {
@@ -109,10 +125,11 @@ impl ArchiveEntry {
             }
             EntrySource::Zip {
                 zip_path,
-                entry_name,
+                entry_index,
+                ..
             } => {
                 let archive = get_or_open_zip(cache, zip_path).ok()?;
-                let mut entry = archive.by_name(entry_name).ok()?;
+                let mut entry = archive.by_index(*entry_index).ok()?;
                 loop {
                     let n = entry.read(&mut buf).ok()?;
                     if n == 0 {
@@ -126,25 +143,62 @@ impl ArchiveEntry {
         Some(*hasher.finalize().as_bytes())
     }
 
-    #[allow(dead_code)]
-    pub fn copy_to(&self, dest: &Path, cache: &mut ZipCache) -> io::Result<()> {
+    /// Single-pass buffered ZIP extraction:
+    /// Opens the ZIP entry once via `by_index`, reads up to `header_bytes` for magic-byte
+    /// extension detection & EXIF inspection, resolves the destination via `prepare_dest`,
+    /// writes the header + remaining stream to a 256 KB `BufWriter`, and returns `(dest, header)`.
+    pub fn stream_zip_with_header<F>(
+        &self,
+        header_bytes: usize,
+        cache: &mut ZipCache,
+        prepare_dest: F,
+    ) -> io::Result<(PathBuf, Vec<u8>)>
+    where
+        F: FnOnce(&[u8]) -> io::Result<PathBuf>,
+    {
         match &self.source {
-            EntrySource::Disk(p) => {
-                fs::copy(p, dest)?;
-                Ok(())
-            }
             EntrySource::Zip {
                 zip_path,
-                entry_name,
+                entry_index,
+                ..
             } => {
                 let archive = get_or_open_zip(cache, zip_path)?;
                 let mut entry = archive
-                    .by_name(entry_name)
+                    .by_index(*entry_index)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                let mut out = File::create(dest)?;
-                io::copy(&mut entry, &mut out)?;
-                Ok(())
+
+                let cap = header_bytes.min(self.size as usize);
+                let mut header = vec![0u8; cap];
+                let mut total = 0;
+                while total < cap {
+                    let n = entry.read(&mut header[total..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                header.truncate(total);
+
+                if header.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Empty or unreadable ZIP entry",
+                    ));
+                }
+
+                let dest = prepare_dest(&header)?;
+                let out_file = File::create(&dest)?;
+                let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, out_file);
+                writer.write_all(&header)?;
+                io::copy(&mut entry, &mut writer)?;
+                writer.flush()?;
+
+                Ok((dest, header))
             }
+            EntrySource::Disk(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stream_zip_with_header called on a disk entry",
+            )),
         }
     }
 }
@@ -152,10 +206,11 @@ impl ArchiveEntry {
 fn get_or_open_zip<'a>(
     cache: &'a mut ZipCache,
     zip_path: &Path,
-) -> io::Result<&'a mut ZipArchive<File>> {
+) -> io::Result<&'a mut ZipArchive<BufReader<File>>> {
     if !cache.contains_key(zip_path) {
         let file = File::open(zip_path)?;
-        let archive = ZipArchive::new(file)
+        let reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+        let archive = ZipArchive::new(reader)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         cache.insert(zip_path.to_path_buf(), archive);
     }
@@ -208,7 +263,8 @@ pub fn collect_sources(paths: &[String]) -> Result<(Vec<ArchiveEntry>, bool), St
             contains_zip = true;
             let file = File::open(path)
                 .map_err(|e| format!("Cannot open ZIP '{}': {}", raw, e))?;
-            let mut archive = ZipArchive::new(file)
+            let reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+            let mut archive = ZipArchive::new(reader)
                 .map_err(|e| format!("Invalid or corrupted ZIP '{}': {}", raw, e))?;
 
             for i in 0..archive.len() {
@@ -231,6 +287,7 @@ pub fn collect_sources(paths: &[String]) -> Result<(Vec<ArchiveEntry>, bool), St
                     source: EntrySource::Zip {
                         zip_path: path.to_path_buf(),
                         entry_name,
+                        entry_index: i,
                     },
                 });
             }

@@ -2,7 +2,7 @@ use crate::archive;
 use crate::dates;
 use crate::matcher::{self, DetailedMatch};
 use crate::scanner;
-use chrono::Datelike;
+use chrono::{DateTime, Datelike};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
@@ -18,6 +18,28 @@ fn sample_jpeg_bytes(seed: u8) -> Vec<u8> {
     data.push(seed);
     data.extend_from_slice(&[0xFF, 0xD9]);
     data
+}
+
+/// Minimal valid JPEG containing an EXIF IFD0 DateTime = "2023:11:14 22:13:20" (Unix 1700000000).
+fn sample_jpeg_with_exif_datetime() -> Vec<u8> {
+    let mut bytes = vec![
+        0xFF, 0xD8, // SOI
+        0xFF, 0xE1, // APP1
+        0x00, 0x36, // Length = 54 (2 + 6 + 46)
+        b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif\0\0
+        b'M', b'M', // Big-endian TIFF
+        0x00, 0x2A, // Magic 42
+        0x00, 0x00, 0x00, 0x08, // IFD0 offset = 8
+        0x00, 0x01, // 1 IFD entry
+        0x01, 0x32, // Tag::DateTime (0x0132)
+        0x00, 0x02, // ASCII
+        0x00, 0x00, 0x00, 0x14, // Count = 20
+        0x00, 0x00, 0x00, 0x1A, // Value offset = 26
+        0x00, 0x00, 0x00, 0x00, // Next IFD = 0
+    ];
+    bytes.extend_from_slice(b"2023:11:14 22:13:20\0");
+    bytes.extend_from_slice(&[0xFF, 0xD9]); // EOI
+    bytes
 }
 
 fn sample_png_bytes() -> Vec<u8> {
@@ -42,31 +64,22 @@ fn matches_supplemental_truncations_counters_edited_and_live_photos() {
     }
     let index = matcher::build_json_index(&jsons);
 
-    // 1. Exact supplemental-metadata.json
     assert_eq!(
         matcher::match_sidecar_detailed(&dir.join("IMG_0001.jpg"), &jsons, &index),
         DetailedMatch::Matched(j_exact.clone())
     );
-
-    // 2. Truncated .suppl.json
     assert_eq!(
         matcher::match_sidecar_detailed(&dir.join("IMG_0002.jpg"), &jsons, &index),
         DetailedMatch::Matched(j_trunc)
     );
-
-    // 3. Duplicate counter swap: IMG_0003(1).jpg -> IMG_0003.jpg.supplemental-met(1).json
     assert_eq!(
         matcher::match_sidecar_detailed(&dir.join("IMG_0003(1).jpg"), &jsons, &index),
         DetailedMatch::Matched(j_counter)
     );
-
-    // 4. Localized -bearbeitet / -edited inheritance
     assert_eq!(
         matcher::match_sidecar_detailed(&dir.join("IMG_0001-bearbeitet.jpg"), &jsons, &index),
         DetailedMatch::Matched(j_exact)
     );
-
-    // 5. Live Photo .MOV -> sibling .HEIC sidecar
     assert_eq!(
         matcher::match_sidecar_detailed(&dir.join("IMG_0004.MOV"), &jsons, &index),
         DetailedMatch::Matched(j_live)
@@ -103,8 +116,26 @@ fn parses_filename_and_folder_dates_and_flags_suspicious_timestamps() {
     assert_eq!(dt3.year(), 2019);
 
     assert!(dates::check_suspicious_unix_timestamp(0).is_some());
-    assert!(dates::check_suspicious_unix_timestamp(4_102_444_800).is_some()); // year 2100
-    assert!(dates::check_suspicious_unix_timestamp(1_700_000_000).is_none()); // Nov 2023
+    assert!(dates::check_suspicious_unix_timestamp(4_102_444_800).is_some());
+    assert!(dates::check_suspicious_unix_timestamp(1_700_000_000).is_none());
+}
+
+#[test]
+fn smart_exif_skip_matches_intact_exif_and_rejects_mismatches() {
+    let jpg = sample_jpeg_with_exif_datetime();
+    let matching_ts = DateTime::from_timestamp(1_700_000_000, 0).map(|d| d.naive_utc());
+    let different_ts = DateTime::from_timestamp(1_600_000_000, 0).map(|d| d.naive_utc());
+
+    // Exact match without GPS -> safe to skip ExifTool
+    assert!(dates::embedded_exif_matches(&jpg, matching_ts, None));
+    // Different timestamp -> must run ExifTool
+    assert!(!dates::embedded_exif_matches(&jpg, different_ts, None));
+    // Target has GPS not present in EXIF -> must run ExifTool
+    assert!(!dates::embedded_exif_matches(
+        &jpg,
+        matching_ts,
+        Some((22.5726, 88.3639))
+    ));
 }
 
 #[test]
@@ -146,7 +177,6 @@ fn scans_multiple_zips_with_cross_zip_matching_dedup_and_health_audit() {
     let png_disguised_bytes = sample_png_bytes();
     let opts = SimpleFileOptions::default();
 
-    // ZIP 1: Contains the photo, a 0-byte corrupted file, a PNG saved as .jpg, and a Trash item
     {
         let mut z1 = ZipWriter::new(File::create(&zip1_path).unwrap());
         z1.start_file("Takeout/Google Photos/Photos from 2023/IMG_1001.jpg", opts)
@@ -155,7 +185,6 @@ fn scans_multiple_zips_with_cross_zip_matching_dedup_and_health_audit() {
 
         z1.start_file("Takeout/Google Photos/Photos from 2023/BROKEN.jpg", opts)
             .unwrap();
-        // 0 bytes written intentionally
 
         z1.start_file("Takeout/Google Photos/Photos from 2023/FAKE_JPG.jpg", opts)
             .unwrap();
@@ -168,8 +197,6 @@ fn scans_multiple_zips_with_cross_zip_matching_dedup_and_health_audit() {
         z1.finish().unwrap();
     }
 
-    // ZIP 2: Contains IMG_1001's JSON sidecar (cross-ZIP!), a suspicious 2099 JSON for FAKE_JPG,
-    // and an exact album duplicate of IMG_1001.jpg
     {
         let mut z2 = ZipWriter::new(File::create(&zip2_path).unwrap());
         z2.start_file(
@@ -185,7 +212,7 @@ fn scans_multiple_zips_with_cross_zip_matching_dedup_and_health_audit() {
             opts,
         )
         .unwrap();
-        z2.write_all(br#"{"photoTakenTime":{"timestamp":"4070908800"}}"#) // Year 2099
+        z2.write_all(br#"{"photoTakenTime":{"timestamp":"4070908800"}}"#)
             .unwrap();
 
         z2.start_file("Takeout/Google Photos/Trip Album/IMG_1001.jpg", opts)
@@ -202,13 +229,13 @@ fn scans_multiple_zips_with_cross_zip_matching_dedup_and_health_audit() {
     .expect("Multi-ZIP scan should succeed");
 
     assert!(summary.is_zip_archive);
-    assert_eq!(summary.photos_found, 4); // IMG_1001 (x2), BROKEN, FAKE_JPG (Trash excluded from photos_found)
+    assert_eq!(summary.photos_found, 4);
     assert_eq!(summary.trash_files_found, 1);
-    assert_eq!(summary.ready_to_process, 2); // IMG_1001 (cross-ZIP matched) + FAKE_JPG
-    assert_eq!(summary.possible_duplicates, 1); // Album copy of IMG_1001
-    assert_eq!(summary.corrupted_files_found, 1); // BROKEN.jpg
-    assert_eq!(summary.wrong_extensions_found, 1); // FAKE_JPG.jpg -> .png
-    assert_eq!(summary.suspicious_dates_found, 1); // FAKE_JPG year 2099
+    assert_eq!(summary.ready_to_process, 2);
+    assert_eq!(summary.possible_duplicates, 1);
+    assert_eq!(summary.corrupted_files_found, 1);
+    assert_eq!(summary.wrong_extensions_found, 1);
+    assert_eq!(summary.suspicious_dates_found, 1);
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

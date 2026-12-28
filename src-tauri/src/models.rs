@@ -83,10 +83,14 @@ pub struct PreflightInfo {
 pub struct ProcessProgress {
     pub current: u64,
     pub total: u64,
+    pub bytes_processed: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
     pub current_file: String,
     pub stage: String,
     pub files_per_sec: f64,
-    pub eta_seconds: u64,
+    pub mb_per_sec: f64,
+    pub eta_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

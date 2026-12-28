@@ -4,7 +4,7 @@
   <p><strong>A local-first Windows desktop utility for restoring, auditing, deduplicating, and exporting Google Photos Takeout archives—straight from folders or multi-part <code>.zip</code> files.</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-0.3.0-111111?style=flat-square" alt="Version 0.3.0" />
+    <img src="https://img.shields.io/badge/version-0.3.1-111111?style=flat-square" alt="Version 0.3.1" />
     <img src="https://img.shields.io/badge/platform-Windows%20x64-111111?style=flat-square" alt="Windows x64" />
     <img src="https://img.shields.io/badge/built%20with-Tauri%20v2%20%2B%20Rust-111111?style=flat-square" alt="Tauri v2 + Rust" />
     <img src="https://img.shields.io/badge/processing-100%25%20Offline-111111?style=flat-square" alt="100% Offline" />
@@ -126,8 +126,8 @@ flowchart LR
 
 Download the latest Windows installer from [GitHub Releases](https://github.com/nuweshhh/takeout-studio/releases/latest):
 
-- **NSIS Installer (Recommended):** `Takeout Studio_0.3.0_x64-setup.exe`
-- **MSI Package:** `Takeout Studio_0.3.0_x64_en-US.msi`
+- **NSIS Installer (Recommended):** `Takeout Studio_0.3.1_x64-setup.exe`
+- **MSI Package:** `Takeout Studio_0.3.1_x64_en-US.msi`
 
 > **Note:** On first run, Windows Defender SmartScreen may display a warning because the installer is not yet code-signed. Click **More info → Run anyway** to proceed.
 

@@ -31,10 +31,14 @@ interface PreflightInfo {
 interface ProcessProgress {
   current: number;
   total: number;
+  bytesProcessed: number;
+  totalBytes: number;
+  percent: number;
   currentFile: string;
   stage: string;
   filesPerSec: number;
-  etaSeconds: number;
+  mbPerSec: number;
+  etaSeconds: number | null;
 }
 
 function formatBytes(bytes: number): string {
@@ -183,10 +187,9 @@ export function ProcessExportScreen() {
     }
   }
 
-  const pct =
-    progress && progress.total > 0
-      ? Math.round((progress.current / progress.total) * 100)
-      : 0;
+  const pct = progress
+    ? Math.min(100, Math.max(0, Math.round(progress.percent)))
+    : 0;
 
   const footerHint = isCancelling
     ? "Stopping ExifTool workers safely..."
@@ -386,38 +389,97 @@ export function ProcessExportScreen() {
 
         {/* Live Progress (ONLY shown while actively processing) */}
         {isProcessing && progress && (
-          <div className="liquid-glass rounded-2xl p-5 space-y-3">
-            <div className="flex items-center justify-between gap-4 text-xs">
-              <span className="font-medium">
-                {isCancelling ? "Stopping workers..." : progress.stage}
-              </span>
-              <span className="text-[var(--text-secondary)]">
-                {progress.current.toLocaleString()} /{" "}
-                {progress.total.toLocaleString()} ({pct}%)
+          <div className="liquid-glass rounded-2xl p-5 space-y-4">
+            {/* Row 1: Stage + single hero percentage */}
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2 text-sm font-semibold">
+                <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)] shrink-0" />
+                <span>
+                  {isCancelling ? "Stopping workers..." : progress.stage}
+                </span>
+              </div>
+              <span className="text-sm font-semibold tabular-nums">
+                {pct}%
               </span>
             </div>
 
-            <div className="w-full h-2 rounded-full bg-[var(--border-hairline)] overflow-hidden">
+            {/* Row 2: Progress bar */}
+            <div className="w-full h-2.5 rounded-full bg-[var(--border-hairline)] overflow-hidden">
               <div
-                className="h-full bg-[var(--accent)] transition-all duration-150"
+                className="h-full bg-[var(--accent)] transition-all duration-200"
                 style={{ width: `${pct}%` }}
               />
             </div>
 
-            <div className="flex items-center justify-between gap-4 text-xs text-[var(--text-muted)]">
-              <div className="font-mono truncate">{progress.currentFile}</div>
-              {progress.filesPerSec > 0 && (
-                <div className="flex items-center gap-3 shrink-0">
-                  <span className="inline-flex items-center gap-1">
-                    <Gauge className="w-3.5 h-3.5" />
-                    {progress.filesPerSec.toFixed(1)} files/s
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <Clock className="w-3.5 h-3.5" />
-                    ETA {formatEta(progress.etaSeconds)}
+            {/* Row 3: Balanced 4-column telemetry grid */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="matte-surface rounded-xl px-3.5 py-2.5">
+                <div className="text-[11px] text-[var(--text-muted)]">Files</div>
+                <div className="text-xs font-semibold tabular-nums mt-0.5">
+                  {progress.current.toLocaleString()}{" "}
+                  <span className="text-[var(--text-muted)] font-normal">
+                    / {progress.total.toLocaleString()}
                   </span>
                 </div>
-              )}
+              </div>
+
+              <div className="matte-surface rounded-xl px-3.5 py-2.5">
+                <div className="text-[11px] text-[var(--text-muted)]">Data</div>
+                <div className="text-xs font-semibold tabular-nums mt-0.5">
+                  {progress.totalBytes > 0 ? (
+                    <>
+                      {formatBytes(progress.bytesProcessed)}{" "}
+                      <span className="text-[var(--text-muted)] font-normal">
+                        / {formatBytes(progress.totalBytes)}
+                      </span>
+                    </>
+                  ) : (
+                    "—"
+                  )}
+                </div>
+              </div>
+
+              <div className="matte-surface rounded-xl px-3.5 py-2.5">
+                <div className="text-[11px] text-[var(--text-muted)] flex items-center gap-1">
+                  <Gauge className="w-3 h-3" />
+                  <span>Speed</span>
+                </div>
+                <div className="text-xs font-semibold tabular-nums mt-0.5">
+                  {progress.mbPerSec > 0 ? (
+                    <>
+                      {progress.mbPerSec.toFixed(1)} MB/s{" "}
+                      <span className="text-[var(--text-muted)] font-normal">
+                        · {progress.filesPerSec.toFixed(1)}/s
+                      </span>
+                    </>
+                  ) : (
+                    "—"
+                  )}
+                </div>
+              </div>
+
+              <div className="matte-surface rounded-xl px-3.5 py-2.5">
+                <div className="text-[11px] text-[var(--text-muted)] flex items-center gap-1">
+                  <Clock className="w-3 h-3" />
+                  <span>Remaining</span>
+                </div>
+                <div className="text-xs font-semibold tabular-nums mt-0.5">
+                  {progress.etaSeconds !== null
+                    ? formatEta(progress.etaSeconds)
+                    : "Estimating..."}
+                </div>
+              </div>
+            </div>
+
+            {/* Row 4: Full-width current file */}
+            <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] pt-0.5">
+              <span className="shrink-0">Current:</span>
+              <span
+                className="font-mono truncate text-[var(--text-secondary)]"
+                title={progress.currentFile}
+              >
+                {progress.currentFile}
+              </span>
             </div>
           </div>
         )}
