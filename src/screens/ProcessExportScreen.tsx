@@ -16,6 +16,7 @@ import {
   Gauge,
   Clock,
   History,
+  RotateCcw,
 } from "lucide-react";
 import {
   useWorkspaceStore,
@@ -69,6 +70,7 @@ function formatEta(seconds: number): string {
 export function ProcessExportScreen() {
   const {
     scanSummary,
+    setScanSummary,
     decisions,
     updateDecisions,
     outputPath,
@@ -228,6 +230,15 @@ export function ProcessExportScreen() {
     }
   }
 
+  function handleStartNewArchive() {
+    setScanSummary(null);
+    setProcessReport(null);
+    setOutputPath("");
+    setProgress(null);
+    updateDecisions({ approved: false });
+    setActiveNav("import");
+  }
+
   const pct = progress
     ? Math.min(100, Math.max(0, Math.round(progress.percent)))
     : 0;
@@ -237,7 +248,7 @@ export function ProcessExportScreen() {
     : isProcessing
     ? "Export in progress. Checkpoint is saved live so you can cancel and resume anytime."
     : processReport?.cancelled
-    ? "Export paused. Checkpoint saved in destination folder — click Start processing to resume."
+    ? "Export paused. Checkpoint saved in destination folder — resume or start a new archive."
     : processReport
     ? "Export complete. Open Reports to inspect the full verification summary."
     : !outputPath
@@ -642,6 +653,16 @@ export function ProcessExportScreen() {
             >
               <Square className="w-3.5 h-3.5 fill-current" />
               <span>{isCancelling ? "Cancelling..." : "Cancel"}</span>
+            </button>
+          )}
+
+          {processReport?.cancelled && !isProcessing && (
+            <button
+              onClick={handleStartNewArchive}
+              className="px-4 py-2.5 rounded-xl text-sm font-medium matte-surface hover:bg-[var(--surface-glass-hover)] flex items-center gap-2 cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>Start new archive</span>
             </button>
           )}
 
