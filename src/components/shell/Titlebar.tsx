@@ -2,8 +2,14 @@ import { Minus, Square, X } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 const appWindow = getCurrentWindow();
+const isWindows =
+  typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
 
 export function Titlebar() {
+  if (!isWindows) {
+    return null;
+  }
+
   return (
     <header
       data-tauri-drag-region

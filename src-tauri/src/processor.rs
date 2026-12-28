@@ -2,6 +2,7 @@
 use std::os::windows::process::CommandExt;
 
 use crate::archive::{self, ArchiveEntry, EntrySource, ZipCache};
+use crate::checkpoint::{self, CheckpointWriter};
 use crate::dates;
 use crate::dedup;
 use crate::matcher::{self, DetailedMatch};
@@ -42,19 +43,57 @@ fn is_quicktime_video(path: &Path) -> bool {
 }
 
 fn resolve_exiftool_cmd() -> PathBuf {
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(dir) = exe_path.parent() {
-            let bundled = dir.join("resources").join("exiftool.exe");
-            if bundled.exists() {
-                return bundled;
-            }
-            let adjacent = dir.join("exiftool.exe");
-            if adjacent.exists() {
-                return adjacent;
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(dir) = exe_path.parent() {
+                let bundled = dir.join("resources").join("exiftool.exe");
+                if bundled.exists() {
+                    return bundled;
+                }
+                let adjacent = dir.join("exiftool.exe");
+                if adjacent.exists() {
+                    return adjacent;
+                }
             }
         }
+        return PathBuf::from("exiftool");
     }
-    PathBuf::from("exiftool")
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(macos_dir) = exe_path.parent() {
+                // AppName.app/Contents/Resources/exiftool
+                let bundled = macos_dir.join("../Resources/exiftool");
+                if bundled.exists() {
+                    return bundled;
+                }
+            }
+        }
+        for candidate in [
+            "/opt/homebrew/bin/exiftool",
+            "/usr/local/bin/exiftool",
+            "/opt/local/bin/exiftool",
+        ] {
+            let p = PathBuf::from(candidate);
+            if p.exists() {
+                return p;
+            }
+        }
+        return PathBuf::from("exiftool");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for candidate in ["/usr/bin/exiftool", "/usr/local/bin/exiftool"] {
+            let p = PathBuf::from(candidate);
+            if p.exists() {
+                return p;
+            }
+        }
+        PathBuf::from("exiftool")
+    }
 }
 
 fn exiftool_command() -> Command {
@@ -94,7 +133,10 @@ fn is_hdd_involved(source_paths: &[String], output_path: &Path) -> bool {
         .any(|p| detect_disk_kind_for_path(&disks, Path::new(p)) == DiskKind::HDD)
 }
 
-pub fn check_preflight(output_path: &str) -> PreflightInfo {
+pub fn check_preflight(
+    output_path: &str,
+    decisions: Option<&ReviewDecisions>,
+) -> PreflightInfo {
     let target = Path::new(output_path);
     let mut best_match_len = 0;
     let mut available_bytes = 0;
@@ -118,9 +160,12 @@ pub fn check_preflight(output_path: &str) -> PreflightInfo {
         .map(|s| s.success())
         .unwrap_or(false);
 
+    let checkpoint = checkpoint::inspect_checkpoint(target, decisions);
+
     PreflightInfo {
         available_bytes,
         exiftool_available,
+        checkpoint,
     }
 }
 
@@ -343,8 +388,6 @@ impl ExifWorker {
             let utc_fmt = ts.utc_dt.format("%Y:%m:%d %H:%M:%S").to_string();
 
             if is_qt_video {
-                // QuickTime spec stores CreateDate/ModifyDate in UTC;
-                // Keys:CreationDate stores local wall-clock time with offset.
                 args.push(format!("-QuickTime:CreateDate={}", utc_fmt));
                 args.push(format!("-QuickTime:ModifyDate={}", utc_fmt));
                 args.push(format!("-TrackCreateDate={}", utc_fmt));
@@ -610,8 +653,6 @@ struct AlbumLink {
     logical_path: PathBuf,
 }
 
-/// Creates album hardlinks **after** ExifTool has finalized `primary_dest`'s inode.
-/// Falls back to `fs::copy` automatically on filesystems that don't support hardlinks (FAT32/exFAT).
 pub fn create_album_hardlink(primary_dest: &Path, album_dest: &Path) -> io::Result<()> {
     if fs::hard_link(primary_dest, album_dest).is_err() {
         fs::copy(primary_dest, album_dest)?;
@@ -627,15 +668,16 @@ fn materialize_album_links(
     reserved: &Mutex<HashSet<PathBuf>>,
     created_dirs: &Mutex<HashSet<PathBuf>>,
     hardlinks_created: &AtomicU64,
-) {
+) -> u64 {
     if links.is_empty() {
-        return;
+        return 0;
     }
     let final_file_name = primary_dest
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
 
+    let mut created = 0u64;
     for link in links {
         let desired = if decisions.output_mode == "preserve" {
             let mut d = out_root.join(&link.logical_path);
@@ -653,8 +695,10 @@ fn materialize_album_links(
             && create_album_hardlink(primary_dest, &album_dest).is_ok()
         {
             hardlinks_created.fetch_add(1, Ordering::Relaxed);
+            created += 1;
         }
     }
+    created
 }
 
 // --- Bounded deadlock-free Condvar queue for `.tgz` -> ExifWorker handoff ---
@@ -753,6 +797,7 @@ impl Drop for ReaderGuard<'_> {
 struct ExportJob {
     entry: ArchiveEntry,
     file_name: String,
+    checkpoint_key: String,
     metadata: Option<ParsedMetadata>,
     album_links: Vec<AlbumLink>,
 }
@@ -837,6 +882,7 @@ pub fn run_export_sources(
     source_paths: &[String],
     output_path: &str,
     decisions: &ReviewDecisions,
+    resume: bool,
 ) -> Result<ProcessReport, String> {
     EXPORT_CANCELLED.store(false, Ordering::SeqCst);
 
@@ -851,13 +897,35 @@ pub fn run_export_sources(
             bytes_processed: 0,
             total_bytes: 0,
             percent: 0.0,
-            current_file: "Indexing folders & archives...".into(),
+            current_file: if resume {
+                "Loading crash-resume checkpoint..."
+            } else {
+                "Indexing folders & archives..."
+            }
+            .into(),
             stage: "Preparing export".into(),
             files_per_sec: 0.0,
             mb_per_sec: 0.0,
             eta_seconds: None,
         },
     );
+
+    // Load verified checkpoint entries when resuming; otherwise clear stale checkpoint
+    let config_hash = checkpoint::compute_config_hash(decisions);
+    let seed_entries = if resume {
+        checkpoint::load_valid_checkpoint(out_root)
+            .map(|c| c.entries)
+            .unwrap_or_default()
+    } else {
+        checkpoint::remove_checkpoint(out_root);
+        Vec::new()
+    };
+
+    let resumed_keys: HashSet<String> = seed_entries.iter().map(|e| e.key.clone()).collect();
+    let initial_reserved: HashSet<PathBuf> = seed_entries
+        .iter()
+        .map(|e| out_root.join(&e.dest_rel))
+        .collect();
 
     let use_hardlinks = decisions.album_mode == "hardlink";
     let need_dedup_groups = decisions.duplicate_rule == "keep_first" || use_hardlinks;
@@ -881,6 +949,7 @@ pub fn run_export_sources(
 
     let dir_index = matcher::build_json_index(&json_logical_set);
     let skipped_count = Arc::new(AtomicU64::new(0));
+    let resumed_count = Arc::new(AtomicU64::new(0));
 
     // 2. Deduplication + canonical timeline selection for hardlink albums
     let mut skip_indices: HashSet<usize> = HashSet::new();
@@ -905,7 +974,6 @@ pub fn run_export_sources(
 
         let groups = dedup::find_duplicate_groups(&media_entries);
         for group in groups {
-            // Skip trash / zero-byte candidates when electing the canonical primary
             let eligible: Vec<usize> = group
                 .into_iter()
                 .filter(|&i| {
@@ -919,7 +987,6 @@ pub fn run_export_sources(
                 continue;
             }
 
-            // In hardlink mode, prefer a non-album (timeline) entry as canonical primary
             let primary_idx = if use_hardlinks {
                 eligible
                     .iter()
@@ -962,7 +1029,7 @@ pub fn run_export_sources(
         }
     }
 
-    // 3. Parallel job preparation & JSON sidecar parsing
+    // 3. Parallel job preparation & JSON sidecar parsing (skipping resumed entries)
     let _ = app.emit(
         "process-progress",
         ProcessProgress {
@@ -1009,6 +1076,12 @@ pub fn run_export_sources(
                 return None;
             }
 
+            let ckpt_key = checkpoint::entry_key(&entry.logical_path, entry.size);
+            if resumed_keys.contains(&ckpt_key) {
+                resumed_count.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+
             let file_name = entry
                 .logical_path
                 .file_name()
@@ -1018,8 +1091,6 @@ pub fn run_export_sources(
 
             let mut album_links = links_by_primary.get(&idx).cloned().unwrap_or_default();
 
-            // In year_month / flat + hardlink mode, if an album-only photo has no timeline copy,
-            // it goes into the timeline and hardlinks back into its own album folder.
             if use_hardlinks && decisions.output_mode != "preserve" {
                 if let Some(self_album) = album_folder_name(&entry.logical_path) {
                     if !album_links.iter().any(|l| l.album_name == self_album) {
@@ -1089,6 +1160,7 @@ pub fn run_export_sources(
             Some(ExportJob {
                 entry,
                 file_name,
+                checkpoint_key: ckpt_key,
                 metadata,
                 album_links,
             })
@@ -1103,6 +1175,7 @@ pub fn run_export_sources(
             metadata_written: 0,
             skipped_count: skipped_count.load(Ordering::Relaxed),
             hardlinks_created: 0,
+            resumed_count: resumed_count.load(Ordering::Relaxed),
             cancelled: true,
             errors: Vec::new(),
         });
@@ -1110,16 +1183,24 @@ pub fn run_export_sources(
 
     let total = jobs.len() as u64;
     if total == 0 {
+        // Everything was already completed in a resumed checkpoint or skipped
+        checkpoint::remove_checkpoint(out_root);
         return Ok(ProcessReport {
             output_path: output_path.to_string(),
             exported_count: 0,
             metadata_written: 0,
             skipped_count: skipped_count.load(Ordering::Relaxed),
             hardlinks_created: 0,
+            resumed_count: resumed_count.load(Ordering::Relaxed),
             cancelled: false,
             errors: Vec::new(),
         });
     }
+
+    let checkpoint_writer: Option<Arc<CheckpointWriter>> =
+        CheckpointWriter::open_with_seed(out_root, &config_hash, &seed_entries)
+            .ok()
+            .map(Arc::new);
 
     let total_bytes: u64 = jobs.iter().map(|j| j.entry.size).sum();
     let total_work: u64 = jobs
@@ -1127,7 +1208,6 @@ pub fn run_export_sources(
         .map(|j| j.entry.size.saturating_add(PER_FILE_WORK_OVERHEAD))
         .sum();
 
-    // Partition jobs into random-access (Disk/ZIP) vs sequential (TGZ)
     let mut disk_zip_indices: Vec<usize> = Vec::new();
     let mut tgz_plans: HashMap<PathBuf, HashMap<usize, usize>> = HashMap::new();
 
@@ -1147,7 +1227,6 @@ pub fn run_export_sources(
         }
     }
 
-    // 4. Disk-aware concurrency & scheduling for Disk/ZIP jobs
     let on_hdd = is_hdd_involved(source_paths, out_root);
     if on_hdd {
         disk_zip_indices.sort_unstable_by(|&a, &b| {
@@ -1208,7 +1287,7 @@ pub fn run_export_sources(
     let metadata_written = Arc::new(AtomicU64::new(0));
     let hardlinks_created = Arc::new(AtomicU64::new(0));
     let errors = Arc::new(Mutex::new(Vec::<ProcessErrorItem>::new()));
-    let reserved_dests = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+    let reserved_dests = Arc::new(Mutex::new(initial_reserved));
     let created_dirs = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
     let tgz_queue = Arc::new(TgzQueue::new(tgz_plans.len(), worker_count * 2));
     let started_at = Instant::now();
@@ -1217,7 +1296,7 @@ pub fn run_export_sources(
     let decisions_clone = decisions.clone();
 
     std::thread::scope(|s| {
-        // Spawn one sequential single-pass reader thread per `.tgz`/`.tar.gz` archive
+        // Sequential single-pass reader threads for `.tgz`/`.tar.gz` archives
         for (tgz_path, plan) in tgz_plans {
             let jobs_ref = Arc::clone(&jobs_arc);
             let queue_ref = Arc::clone(&tgz_queue);
@@ -1232,6 +1311,7 @@ pub fn run_export_sources(
             let bytes_ref = Arc::clone(&bytes_processed);
             let work_ref = Arc::clone(&work_completed);
             let last_emit_ref = Arc::clone(&last_emit_ms);
+            let ckpt_ref = checkpoint_writer.clone();
             let out_ref = &out_root_buf;
             let dec_ref = &decisions_clone;
 
@@ -1337,7 +1417,7 @@ pub fn run_export_sources(
                                     }
                                     meta_ref.fetch_add(1, Ordering::Relaxed);
                                 }
-                                materialize_album_links(
+                                let links_added = materialize_album_links(
                                     &dest,
                                     &job.album_links,
                                     out_ref,
@@ -1346,6 +1426,15 @@ pub fn run_export_sources(
                                     &created_dirs_ref,
                                     &hardlinks_ref,
                                 );
+                                if let Some(cw) = ckpt_ref.as_deref() {
+                                    cw.record(
+                                        &job.checkpoint_key,
+                                        out_ref,
+                                        &dest,
+                                        smart_skip,
+                                        links_added,
+                                    );
+                                }
                                 progress.record(job.entry.size, &job.file_name);
                             }
                         }
@@ -1372,7 +1461,7 @@ pub fn run_export_sources(
             });
         }
 
-        // Spawn ExifWorker pool handling both Disk/ZIP jobs and extracted TGZ metadata tasks
+        // ExifWorker pool for Disk/ZIP jobs + extracted TGZ metadata writes
         for _ in 0..worker_count {
             let jobs_ref = Arc::clone(&jobs_arc);
             let dz_ref = Arc::clone(&dz_arc);
@@ -1389,6 +1478,7 @@ pub fn run_export_sources(
             let errors_ref = Arc::clone(&errors);
             let reserved_ref = Arc::clone(&reserved_dests);
             let created_dirs_ref = Arc::clone(&created_dirs);
+            let ckpt_ref = checkpoint_writer.clone();
             let out_ref = &out_root_buf;
             let dec_ref = &decisions_clone;
 
@@ -1413,7 +1503,6 @@ pub fn run_export_sources(
                         break;
                     }
 
-                    // Prioritize ready TGZ metadata writes so extracted files clear quickly
                     if let Some(task) = queue_ref.try_pop() {
                         let job = &jobs_ref[task.job_idx];
                         let ts = job.metadata.as_ref().and_then(|m| m.timestamp.as_ref());
@@ -1429,7 +1518,7 @@ pub fn run_export_sources(
                             apply_os_file_times(&task.dest, t);
                         }
                         let _ = task.header;
-                        materialize_album_links(
+                        let links_added = materialize_album_links(
                             &task.dest,
                             &job.album_links,
                             out_ref,
@@ -1438,11 +1527,19 @@ pub fn run_export_sources(
                             &created_dirs_ref,
                             &hardlinks_ref,
                         );
+                        if let Some(cw) = ckpt_ref.as_deref() {
+                            cw.record(
+                                &job.checkpoint_key,
+                                out_ref,
+                                &task.dest,
+                                wrote,
+                                links_added,
+                            );
+                        }
                         progress.record(job.entry.size, &job.file_name);
                         continue;
                     }
 
-                    // Grab next Disk or ZIP job
                     let dz_pos = next_dz_ref.fetch_add(1, Ordering::Relaxed);
                     if dz_pos < dz_ref.len() {
                         let job = &jobs_ref[dz_ref[dz_pos]];
@@ -1507,7 +1604,7 @@ pub fn run_export_sources(
                                             }
 
                                             if copied_via_exiftool {
-                                                materialize_album_links(
+                                                let links_added = materialize_album_links(
                                                     &dest,
                                                     &job.album_links,
                                                     out_ref,
@@ -1516,6 +1613,15 @@ pub fn run_export_sources(
                                                     &created_dirs_ref,
                                                     &hardlinks_ref,
                                                 );
+                                                if let Some(cw) = ckpt_ref.as_deref() {
+                                                    cw.record(
+                                                        &job.checkpoint_key,
+                                                        out_ref,
+                                                        &dest,
+                                                        true,
+                                                        links_added,
+                                                    );
+                                                }
                                             } else if let Err(e) = fs::copy(src_path, &dest) {
                                                 errors_ref.lock().unwrap().push(ProcessErrorItem {
                                                     file: job.file_name.clone(),
@@ -1523,12 +1629,14 @@ pub fn run_export_sources(
                                                 });
                                             } else {
                                                 exported_ref.fetch_add(1, Ordering::Relaxed);
+                                                let mut wrote_meta = false;
 
                                                 if smart_skip {
                                                     if let Some(t) = ts {
                                                         apply_os_file_times(&dest, t);
                                                     }
                                                     meta_ref.fetch_add(1, Ordering::Relaxed);
+                                                    wrote_meta = true;
                                                 } else if needs_exif && ext_override.is_some() {
                                                     let wrote = match (
                                                         &job.metadata,
@@ -1542,6 +1650,7 @@ pub fn run_export_sources(
                                                     };
                                                     if wrote {
                                                         meta_ref.fetch_add(1, Ordering::Relaxed);
+                                                        wrote_meta = true;
                                                     } else if let Some(t) = ts {
                                                         apply_os_file_times(&dest, t);
                                                     }
@@ -1549,7 +1658,7 @@ pub fn run_export_sources(
                                                     apply_os_file_times(&dest, t);
                                                 }
 
-                                                materialize_album_links(
+                                                let links_added = materialize_album_links(
                                                     &dest,
                                                     &job.album_links,
                                                     out_ref,
@@ -1558,6 +1667,15 @@ pub fn run_export_sources(
                                                     &created_dirs_ref,
                                                     &hardlinks_ref,
                                                 );
+                                                if let Some(cw) = ckpt_ref.as_deref() {
+                                                    cw.record(
+                                                        &job.checkpoint_key,
+                                                        out_ref,
+                                                        &dest,
+                                                        wrote_meta,
+                                                        links_added,
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -1602,6 +1720,7 @@ pub fn run_export_sources(
                                 match stream_res {
                                     Ok((dest, header)) => {
                                         exported_ref.fetch_add(1, Ordering::Relaxed);
+                                        let mut wrote_meta = false;
 
                                         let needs_exif = job
                                             .metadata
@@ -1619,6 +1738,7 @@ pub fn run_export_sources(
                                                 apply_os_file_times(&dest, t);
                                             }
                                             meta_ref.fetch_add(1, Ordering::Relaxed);
+                                            wrote_meta = true;
                                         } else if needs_exif {
                                             let wrote = match (&job.metadata, exif_worker.as_mut())
                                             {
@@ -1628,12 +1748,13 @@ pub fn run_export_sources(
                                             };
                                             if wrote {
                                                 meta_ref.fetch_add(1, Ordering::Relaxed);
+                                                wrote_meta = true;
                                             } else if let Some(t) = ts {
                                                 apply_os_file_times(&dest, t);
                                             }
                                         }
 
-                                        materialize_album_links(
+                                        let links_added = materialize_album_links(
                                             &dest,
                                             &job.album_links,
                                             out_ref,
@@ -1642,6 +1763,15 @@ pub fn run_export_sources(
                                             &created_dirs_ref,
                                             &hardlinks_ref,
                                         );
+                                        if let Some(cw) = ckpt_ref.as_deref() {
+                                            cw.record(
+                                                &job.checkpoint_key,
+                                                out_ref,
+                                                &dest,
+                                                wrote_meta,
+                                                links_added,
+                                            );
+                                        }
                                     }
                                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                                         if dec_ref.skip_corrupted {
@@ -1668,7 +1798,6 @@ pub fn run_export_sources(
                         continue;
                     }
 
-                    // No Disk/ZIP jobs left: wait for remaining TGZ metadata tasks or finish
                     if let Some(task) = queue_ref.wait_pop_or_done() {
                         let job = &jobs_ref[task.job_idx];
                         let ts = job.metadata.as_ref().and_then(|m| m.timestamp.as_ref());
@@ -1684,7 +1813,7 @@ pub fn run_export_sources(
                             apply_os_file_times(&task.dest, t);
                         }
                         let _ = task.header;
-                        materialize_album_links(
+                        let links_added = materialize_album_links(
                             &task.dest,
                             &job.album_links,
                             out_ref,
@@ -1693,6 +1822,15 @@ pub fn run_export_sources(
                             &created_dirs_ref,
                             &hardlinks_ref,
                         );
+                        if let Some(cw) = ckpt_ref.as_deref() {
+                            cw.record(
+                                &job.checkpoint_key,
+                                out_ref,
+                                &task.dest,
+                                wrote,
+                                links_added,
+                            );
+                        }
                         progress.record(job.entry.size, &job.file_name);
                     } else {
                         break;
@@ -1706,11 +1844,18 @@ pub fn run_export_sources(
         }
     });
 
+    // Drop the writer before deleting the checkpoint file (required on Windows)
+    drop(checkpoint_writer);
+
     let was_cancelled = EXPORT_CANCELLED.load(Ordering::Relaxed);
     let final_errors = match Arc::try_unwrap(errors) {
         Ok(m) => m.into_inner().unwrap_or_default(),
         Err(arc) => arc.lock().unwrap().clone(),
     };
+
+    if !was_cancelled && final_errors.is_empty() {
+        checkpoint::remove_checkpoint(out_root);
+    }
 
     Ok(ProcessReport {
         output_path: output_path.to_string(),
@@ -1718,6 +1863,7 @@ pub fn run_export_sources(
         metadata_written: metadata_written.load(Ordering::Relaxed),
         skipped_count: skipped_count.load(Ordering::Relaxed),
         hardlinks_created: hardlinks_created.load(Ordering::Relaxed),
+        resumed_count: resumed_count.load(Ordering::Relaxed),
         cancelled: was_cancelled,
         errors: final_errors,
     })

@@ -80,9 +80,18 @@ pub struct ReviewDecisions {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CheckpointInfo {
+    pub completed_count: u64,
+    pub config_matches: bool,
+    pub created_unix: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreflightInfo {
     pub available_bytes: u64,
     pub exiftool_available: bool,
+    pub checkpoint: Option<CheckpointInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,6 +124,7 @@ pub struct ProcessReport {
     pub metadata_written: u64,
     pub skipped_count: u64,
     pub hardlinks_created: u64,
+    pub resumed_count: u64,
     pub cancelled: bool,
     pub errors: Vec<ProcessErrorItem>,
 }

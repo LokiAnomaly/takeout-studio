@@ -109,6 +109,14 @@ export function ReportsScreen() {
               label: "Album hardlinks",
               value: (processReport.hardlinksCreated ?? 0).toLocaleString(),
             },
+            ...(processReport.resumedCount
+              ? [
+                  {
+                    label: "Resumed",
+                    value: processReport.resumedCount.toLocaleString(),
+                  },
+                ]
+              : []),
             {
               label: "Skipped",
               value: processReport.skippedCount.toLocaleString(),

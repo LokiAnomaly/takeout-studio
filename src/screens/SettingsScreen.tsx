@@ -220,7 +220,7 @@ export function SettingsScreen() {
           <span>Engine stack</span>
         </div>
         <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-          Takeout Studio v0.1.1 · Tauri v2 + Rust parallel scanner (jwalk),
+          Takeout Studio v0.5.0 · Tauri v2 + Rust parallel scanner (jwalk),
           BLAKE3 deduplication (rayon), and persistent exiftool -stay_open
           metadata writer.
         </p>

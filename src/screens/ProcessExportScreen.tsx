@@ -15,6 +15,7 @@ import {
   ArrowRight,
   Gauge,
   Clock,
+  History,
 } from "lucide-react";
 import {
   useWorkspaceStore,
@@ -23,9 +24,16 @@ import {
   AlbumMode,
 } from "../store/useWorkspaceStore";
 
+interface CheckpointInfo {
+  completedCount: number;
+  configMatches: boolean;
+  createdUnix: number;
+}
+
 interface PreflightInfo {
   availableBytes: number;
   exiftoolAvailable: boolean;
+  checkpoint: CheckpointInfo | null;
 }
 
 interface ProcessProgress {
@@ -73,9 +81,25 @@ export function ProcessExportScreen() {
   } = useWorkspaceStore();
 
   const [preflight, setPreflight] = useState<PreflightInfo | null>(null);
+  const [resumeFromCheckpoint, setResumeFromCheckpoint] = useState(true);
   const [progress, setProgress] = useState<ProcessProgress | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const decisionsPayload = {
+    missingDateRule: decisions.missingDateRule,
+    duplicateRule: decisions.duplicateRule,
+    ambiguousRule: decisions.ambiguousRule,
+    skipTrash: decisions.skipTrash,
+    writeFavorites: decisions.writeFavorites,
+    writePeopleTags: decisions.writePeopleTags,
+    outputMode: decisions.outputMode,
+    albumMode: decisions.albumMode,
+    fixWrongExtensions: decisions.fixWrongExtensions,
+    skipCorrupted: decisions.skipCorrupted,
+    suspiciousDateRule: decisions.suspiciousDateRule,
+    timezoneMode: decisions.timezoneMode,
+  };
 
   useEffect(() => {
     const unlistenPromise = listen<ProcessProgress>("process-progress", (e) => {
@@ -87,14 +111,38 @@ export function ProcessExportScreen() {
   }, []);
 
   useEffect(() => {
-    if (!outputPath) {
-      setPreflight(null);
+    if (!outputPath || isProcessing) {
+      if (!outputPath) setPreflight(null);
       return;
     }
-    invoke<PreflightInfo>("check_preflight", { outputPath })
-      .then(setPreflight)
+    invoke<PreflightInfo>("check_preflight", {
+      outputPath,
+      decisions: decisionsPayload,
+    })
+      .then((info) => {
+        setPreflight(info);
+        if (info.checkpoint) {
+          setResumeFromCheckpoint(info.checkpoint.configMatches);
+        }
+      })
       .catch(() => setPreflight(null));
-  }, [outputPath]);
+  }, [
+    outputPath,
+    isProcessing,
+    processReport,
+    decisions.outputMode,
+    decisions.albumMode,
+    decisions.timezoneMode,
+    decisions.duplicateRule,
+    decisions.missingDateRule,
+    decisions.ambiguousRule,
+    decisions.suspiciousDateRule,
+    decisions.skipTrash,
+    decisions.skipCorrupted,
+    decisions.fixWrongExtensions,
+    decisions.writeFavorites,
+    decisions.writePeopleTags,
+  ]);
 
   if (!scanSummary || !decisions.approved) {
     return (
@@ -119,8 +167,12 @@ export function ProcessExportScreen() {
     );
   }
 
+  const activeCheckpoint = preflight?.checkpoint ?? null;
+  const willResume = Boolean(activeCheckpoint && resumeFromCheckpoint);
+
   const hasEnoughSpace =
-    preflight !== null && preflight.availableBytes >= scanSummary.totalBytes;
+    preflight !== null &&
+    (preflight.availableBytes >= scanSummary.totalBytes || willResume);
 
   const canStart = Boolean(outputPath) && hasEnoughSpace && !isProcessing;
 
@@ -154,20 +206,8 @@ export function ProcessExportScreen() {
       const report = await invoke<ProcessReport>("start_export", {
         sourcePaths: sources,
         outputPath,
-        decisions: {
-          missingDateRule: decisions.missingDateRule,
-          duplicateRule: decisions.duplicateRule,
-          ambiguousRule: decisions.ambiguousRule,
-          skipTrash: decisions.skipTrash,
-          writeFavorites: decisions.writeFavorites,
-          writePeopleTags: decisions.writePeopleTags,
-          outputMode: decisions.outputMode,
-          albumMode: decisions.albumMode,
-          fixWrongExtensions: decisions.fixWrongExtensions,
-          skipCorrupted: decisions.skipCorrupted,
-          suspiciousDateRule: decisions.suspiciousDateRule,
-          timezoneMode: decisions.timezoneMode,
-        },
+        decisions: decisionsPayload,
+        resume: willResume,
       });
       setProcessReport(report);
     } catch (err) {
@@ -193,17 +233,19 @@ export function ProcessExportScreen() {
     : 0;
 
   const footerHint = isCancelling
-    ? "Stopping ExifTool workers safely..."
+    ? "Stopping ExifTool workers safely and saving checkpoint..."
     : isProcessing
-    ? "Export in progress. You can cancel safely at any time."
+    ? "Export in progress. Checkpoint is saved live so you can cancel and resume anytime."
     : processReport?.cancelled
-    ? "Export stopped early. Files already copied remain intact in the destination folder."
+    ? "Export paused. Checkpoint saved in destination folder — click Start processing to resume."
     : processReport
     ? "Export complete. Open Reports to inspect the full verification summary."
     : !outputPath
     ? "Select a destination folder above to run disk-space and engine checks."
     : !hasEnoughSpace
     ? "Not enough free disk space on the selected drive."
+    : willResume && activeCheckpoint
+    ? `Ready to resume — ${activeCheckpoint.completedCount.toLocaleString()} previously exported file(s) will be skipped.`
     : "Pre-flight checks passed. Ready to export your library.";
 
   return (
@@ -247,7 +289,7 @@ export function ProcessExportScreen() {
                   <div>
                     <div className="font-semibold">Destination disk space</div>
                     <div className="text-[var(--text-muted)]">
-                      Required: {formatBytes(scanSummary.totalBytes)} ·
+                      Archive: {formatBytes(scanSummary.totalBytes)} ·
                       Available: {formatBytes(preflight.availableBytes)}
                     </div>
                   </div>
@@ -273,6 +315,53 @@ export function ProcessExportScreen() {
                 ) : (
                   <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
                 )}
+              </div>
+            </div>
+          )}
+
+          {/* Crash-Resume Checkpoint Banner */}
+          {activeCheckpoint && !isProcessing && (
+            <div className="matte-surface rounded-xl p-4 border border-[var(--accent)]/40 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <History className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold">
+                      Interrupted export checkpoint found (
+                      {activeCheckpoint.completedCount.toLocaleString()} verified{" "}
+                      {activeCheckpoint.completedCount === 1 ? "file" : "files"}
+                      )
+                    </div>
+                    <div className="text-xs text-[var(--text-muted)] mt-0.5">
+                      {activeCheckpoint.configMatches
+                        ? "Settings match the previous run. Resume to skip already-exported files."
+                        : "Export layout, timezone, or rules changed since the previous run. Starting fresh is recommended."}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={() => setResumeFromCheckpoint(true)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors ${
+                      resumeFromCheckpoint
+                        ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                        : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+                    }`}
+                  >
+                    Resume export
+                  </button>
+                  <button
+                    onClick={() => setResumeFromCheckpoint(false)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors ${
+                      !resumeFromCheckpoint
+                        ? "bg-[var(--accent-soft)] border-[var(--accent)]"
+                        : "matte-surface hover:bg-[var(--surface-glass-hover)]"
+                    }`}
+                  >
+                    Start fresh
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -494,7 +583,7 @@ export function ProcessExportScreen() {
               {processReport.cancelled ? (
                 <>
                   <AlertTriangle className="w-4 h-4 text-amber-400" />
-                  <span>Export cancelled</span>
+                  <span>Export paused (checkpoint saved)</span>
                 </>
               ) : (
                 <>
@@ -515,6 +604,14 @@ export function ProcessExportScreen() {
                   label: "Album hardlinks",
                   value: processReport.hardlinksCreated ?? 0,
                 },
+                ...(processReport.resumedCount
+                  ? [
+                      {
+                        label: "Resumed (already done)",
+                        value: processReport.resumedCount,
+                      },
+                    ]
+                  : []),
                 { label: "Skipped", value: processReport.skippedCount },
                 { label: "Errors", value: processReport.errors.length },
               ].map((s) => (
@@ -548,7 +645,7 @@ export function ProcessExportScreen() {
             </button>
           )}
 
-          {processReport && !isProcessing ? (
+          {processReport && !isProcessing && !processReport.cancelled ? (
             <button
               onClick={() => setActiveNav("reports")}
               className="px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90 flex items-center gap-2 cursor-pointer"
@@ -566,6 +663,11 @@ export function ProcessExportScreen() {
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
                   Processing...
+                </>
+              ) : willResume ? (
+                <>
+                  <Play className="w-4 h-4" />
+                  Resume processing
                 </>
               ) : (
                 <>

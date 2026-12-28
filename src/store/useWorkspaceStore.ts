@@ -74,6 +74,7 @@ export interface ProcessErrorItem {
 }
 
 export interface ProcessReport {
+  resumedCount?: number;
   outputPath: string;
   exportedCount: number;
   metadataWritten: number;

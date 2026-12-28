@@ -1,4 +1,5 @@
 mod archive;
+mod checkpoint;
 mod dates;
 mod dedup;
 mod matcher;
@@ -30,10 +31,15 @@ async fn scan_takeout(
 }
 
 #[tauri::command]
-async fn check_preflight(output_path: String) -> Result<PreflightInfo, String> {
-    tauri::async_runtime::spawn_blocking(move || processor::check_preflight(&output_path))
-        .await
-        .map_err(|e| format!("Preflight check failed: {}", e))
+async fn check_preflight(
+    output_path: String,
+    decisions: Option<ReviewDecisions>,
+) -> Result<PreflightInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        processor::check_preflight(&output_path, decisions.as_ref())
+    })
+    .await
+    .map_err(|e| format!("Preflight check failed: {}", e))
 }
 
 #[tauri::command]
@@ -43,6 +49,7 @@ async fn start_export(
     source_paths: Option<Vec<String>>,
     output_path: String,
     decisions: ReviewDecisions,
+    resume: Option<bool>,
 ) -> Result<ProcessReport, String> {
     let resolved: Vec<String> = match (source_paths, source_path) {
         (Some(list), _) if !list.is_empty() => list,
@@ -50,8 +57,10 @@ async fn start_export(
         _ => return Err("No source folder or archive provided.".into()),
     };
 
+    let should_resume = resume.unwrap_or(false);
+
     tauri::async_runtime::spawn_blocking(move || {
-        processor::run_export_sources(&app, &resolved, &output_path, &decisions)
+        processor::run_export_sources(&app, &resolved, &output_path, &decisions, should_resume)
     })
     .await
     .map_err(|e| format!("Export task failed: {}", e))?
@@ -62,13 +71,36 @@ fn cancel_export() {
     processor::request_cancel();
 }
 
+fn open_with_os(target: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(target);
+        c
+    };
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(target);
+        c
+    };
+
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(target);
+        c
+    };
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed to open '{}': {}", target, e))?;
+    Ok(())
+}
+
 #[tauri::command]
 fn open_folder(path: String) -> Result<(), String> {
-    std::process::Command::new("explorer")
-        .arg(&path)
-        .spawn()
-        .map_err(|e| format!("Failed to open folder: {}", e))?;
-    Ok(())
+    open_with_os(&path)
 }
 
 #[tauri::command]
@@ -76,11 +108,7 @@ fn open_url(url: String) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err("Only HTTPS URLs are allowed.".into());
     }
-    std::process::Command::new("explorer")
-        .arg(&url)
-        .spawn()
-        .map_err(|e| format!("Failed to open URL: {}", e))?;
-    Ok(())
+    open_with_os(&url)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

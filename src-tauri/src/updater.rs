@@ -32,6 +32,62 @@ pub struct UpdateInfo {
     pub release_url: String,
 }
 
+fn select_platform_asset(assets: &[GithubAsset]) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"))
+            })
+            .map(|a| a.browser_download_url.clone())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let dmgs: Vec<&GithubAsset> = assets
+            .iter()
+            .filter(|a| a.name.to_ascii_lowercase().ends_with(".dmg"))
+            .collect();
+
+        #[cfg(target_arch = "aarch64")]
+        let arch_match = dmgs.iter().find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.contains("aarch64") || n.contains("arm64")
+        });
+
+        #[cfg(target_arch = "x86_64")]
+        let arch_match = dmgs.iter().find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            n.contains("x64") || n.contains("x86_64")
+        });
+
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let arch_match: Option<&&GithubAsset> = None;
+
+        arch_match
+            .copied()
+            .or_else(|| dmgs.first().copied())
+            .map(|a| a.browser_download_url.clone())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".appimage"))
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".deb"))
+            })
+            .map(|a| a.browser_download_url.clone())
+    }
+}
+
 #[tauri::command]
 pub async fn check_for_update() -> Result<UpdateInfo, String> {
     let current_str = env!("CARGO_PKG_VERSION").to_string();
@@ -59,18 +115,7 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
     let latest_ver = semver::Version::parse(&latest_str)
         .map_err(|e| format!("Invalid release version '{}': {}", latest_str, e))?;
 
-    // Prefer the NSIS -setup.exe installer, fall back to .msi
-    let download_url = release
-        .assets
-        .iter()
-        .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
-        .or_else(|| {
-            release
-                .assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"))
-        })
-        .map(|a| a.browser_download_url.clone());
+    let download_url = select_platform_asset(&release.assets);
 
     Ok(UpdateInfo {
         has_update: latest_ver > current_ver,
@@ -105,7 +150,7 @@ pub async fn install_update(app: AppHandle, download_url: String) -> Result<(), 
     let filename = download_url
         .rsplit('/')
         .next()
-        .unwrap_or("TakeoutStudio-update-setup.exe");
+        .unwrap_or("TakeoutStudio-update");
     let temp_path = std::env::temp_dir().join(filename);
 
     let mut file =
@@ -114,8 +159,7 @@ pub async fn install_update(app: AppHandle, download_url: String) -> Result<(), 
         .map_err(|e| format!("Failed writing installer: {}", e))?;
     drop(file);
 
-    // Launch the downloaded installer
-    #[cfg(windows)]
+    #[cfg(target_os = "windows")]
     {
         if filename.to_ascii_lowercase().ends_with(".msi") {
             Command::new("msiexec")
@@ -127,9 +171,38 @@ pub async fn install_update(app: AppHandle, download_url: String) -> Result<(), 
                 .spawn()
                 .map_err(|e| format!("Failed to launch installer: {}", e))?;
         }
+        app.exit(0);
     }
 
-    // Close Takeout Studio so the installer can replace files cleanly
-    app.exit(0);
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&temp_path)
+            .spawn()
+            .map_err(|e| format!("Failed to mount DMG installer: {}", e))?;
+        app.exit(0);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if filename.to_ascii_lowercase().ends_with(".appimage") {
+            let _ = std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o755));
+            let dir = temp_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("/tmp"));
+            Command::new("xdg-open")
+                .arg(dir)
+                .spawn()
+                .map_err(|e| format!("Failed to reveal AppImage: {}", e))?;
+        } else {
+            Command::new("xdg-open")
+                .arg(&temp_path)
+                .spawn()
+                .map_err(|e| format!("Failed to open package: {}", e))?;
+        }
+        let _ = app;
+    }
+
     Ok(())
 }

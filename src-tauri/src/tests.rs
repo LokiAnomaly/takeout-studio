@@ -373,3 +373,67 @@ fn scans_tgz_and_creates_album_hardlink() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn checkpoint_recovers_from_truncated_crash_line_and_detects_config_changes() {
+    use crate::checkpoint::{self, CheckpointWriter};
+    use crate::models::ReviewDecisions;
+    use std::fs::OpenOptions;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("takeout_studio_ckpt_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(temp_dir.join("2024/01")).unwrap();
+
+    let exported_ok = temp_dir.join("2024/01/IMG_01.jpg");
+    let deleted_later = temp_dir.join("2024/01/IMG_02.jpg");
+    fs::write(&exported_ok, b"valid").unwrap();
+    fs::write(&deleted_later, b"temp").unwrap();
+
+    let decisions = ReviewDecisions {
+        missing_date_rule: "parse_filename".into(),
+        duplicate_rule: "keep_first".into(),
+        ambiguous_rule: "skip".into(),
+        skip_trash: true,
+        write_favorites: true,
+        write_people_tags: true,
+        output_mode: "year_month".into(),
+        album_mode: "hardlink".into(),
+        fix_wrong_extensions: true,
+        skip_corrupted: true,
+        suspicious_date_rule: "keep_as_is".into(),
+        timezone_mode: "gps_then_local".into(),
+    };
+
+    let hash = checkpoint::compute_config_hash(&decisions);
+    {
+        let writer = CheckpointWriter::open_with_seed(&temp_dir, &hash, &[]).unwrap();
+        writer.record("Takeout/IMG_01.jpg::5", &temp_dir, &exported_ok, true, 1);
+        writer.record("Takeout/IMG_02.jpg::4", &temp_dir, &deleted_later, true, 0);
+    }
+
+    // Simulate a sudden power cut leaving a half-written JSON line + one file deleted
+    let mut raw = OpenOptions::new()
+        .append(true)
+        .open(checkpoint::checkpoint_path(&temp_dir))
+        .unwrap();
+    raw.write_all(br#"{"type":"done","key":"TRUNCATED"#).unwrap();
+    drop(raw);
+    fs::remove_file(&deleted_later).unwrap();
+
+    // Only IMG_01.jpg should survive validation, and config should match
+    let info = checkpoint::inspect_checkpoint(&temp_dir, Some(&decisions)).unwrap();
+    assert_eq!(info.completed_count, 1);
+    assert!(info.config_matches);
+
+    // Changing output_mode should flag config_matches = false
+    let mut changed = decisions.clone();
+    changed.output_mode = "flat".into();
+    let info_changed = checkpoint::inspect_checkpoint(&temp_dir, Some(&changed)).unwrap();
+    assert!(!info_changed.config_matches);
+
+    checkpoint::remove_checkpoint(&temp_dir);
+    assert!(!checkpoint::checkpoint_path(&temp_dir).exists());
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
