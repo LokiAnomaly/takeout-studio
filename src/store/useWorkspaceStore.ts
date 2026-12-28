@@ -15,7 +15,8 @@ export type MissingDateRule = "parse_filename" | "use_folder_year" | "skip";
 export type DuplicateRule = "keep_first" | "keep_all";
 export type AmbiguousRule = "skip" | "use_first_match";
 export type OutputMode = "preserve" | "year_month" | "flat";
-export type AlbumMode = "keep_separate" | "merge" | "skip_albums";
+export type AlbumMode = "keep_separate" | "hardlink" | "merge" | "skip_albums";
+export type TimezoneMode = "gps_then_local" | "local" | "utc";
 export type SuspiciousDateRule =
   | "keep_as_is"
   | "fallback_filename"
@@ -34,6 +35,7 @@ export interface ReviewDecisions {
   skipCorrupted: boolean;
   suspiciousDateRule: SuspiciousDateRule;
   approved: boolean;
+  timezoneMode: TimezoneMode;
 }
 
 export interface ScanSummary {
@@ -63,6 +65,7 @@ export interface ScanSummary {
   corruptedFiles: string[];
   suspiciousDateFiles: string[];
   wrongExtensionFiles: string[];
+  sourceMode: string;
 }
 
 export interface ProcessErrorItem {
@@ -76,6 +79,7 @@ export interface ProcessReport {
   metadataWritten: number;
   skippedCount: number;
   cancelled: boolean;
+  hardlinksCreated: number;
   errors: ProcessErrorItem[];
 }
 
@@ -124,6 +128,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
   outputPath: "",
   processReport: null,
   decisions: {
+    timezoneMode: "gps_then_local",
     missingDateRule: "parse_filename",
     duplicateRule: "keep_first",
     ambiguousRule: "skip",
@@ -163,4 +168,4 @@ export const useWorkspaceStore = create<WorkspaceState>((set) => ({
     set({ autoCheckUpdates: enabled });
   },
   setUpdateInfo: (updateInfo) => set({ updateInfo }),
-}));
+})); 

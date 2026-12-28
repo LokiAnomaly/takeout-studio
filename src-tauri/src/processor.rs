@@ -8,30 +8,28 @@ use crate::matcher::{self, DetailedMatch};
 use crate::models::{
     PreflightInfo, ProcessErrorItem, ProcessProgress, ProcessReport, ReviewDecisions,
 };
-use chrono::{DateTime, Datelike, NaiveDateTime};
+use crate::timezone::{self, ResolvedTimestamp};
+use chrono::Datelike;
+use flate2::read::GzDecoder;
 use rayon::prelude::*;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
-use std::fs::{self, FileTimes, OpenOptions};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use sysinfo::{DiskKind, Disks};
+use tar::Archive as TarArchive;
 use tauri::{AppHandle, Emitter};
 
-const PHOTO_EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff", "dng", "raw",
-];
-const VIDEO_EXTS: &[&str] = &[
-    "mp4", "mov", "m4v", "mkv", "avi", "webm", "3gp", "mts", "wmv",
-];
 const QUICKTIME_VIDEO_EXTS: &[&str] = &["mp4", "mov", "m4v", "3gp"];
-const EXIF_HEADER_READ_BYTES: usize = 65_536; // 64 KB covers magic bytes + EXIF APP1
-const PER_FILE_WORK_OVERHEAD: u64 = 1_500_000; // ~1.5 MB equivalent fixed per-file I/O + ExifTool cost
+const EXIF_HEADER_READ_BYTES: usize = 65_536;
+const PER_FILE_WORK_OVERHEAD: u64 = 1_500_000;
 const PROGRESS_EMIT_INTERVAL_MS: u64 = 250;
+const IO_BUF_CAPACITY: usize = 256 * 1024;
 
 static EXPORT_CANCELLED: AtomicBool = AtomicBool::new(false);
 
@@ -39,19 +37,8 @@ pub fn request_cancel() {
     EXPORT_CANCELLED.store(true, Ordering::SeqCst);
 }
 
-fn is_ext(path: &Path, list: &[&str]) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| list.contains(&e.to_ascii_lowercase().as_str()))
-        .unwrap_or(false)
-}
-
-fn is_media(path: &Path) -> bool {
-    is_ext(path, PHOTO_EXTS) || is_ext(path, VIDEO_EXTS)
-}
-
 fn is_quicktime_video(path: &Path) -> bool {
-    is_ext(path, QUICKTIME_VIDEO_EXTS)
+    archive::is_ext(path, QUICKTIME_VIDEO_EXTS)
 }
 
 fn resolve_exiftool_cmd() -> PathBuf {
@@ -73,7 +60,7 @@ fn resolve_exiftool_cmd() -> PathBuf {
 fn exiftool_command() -> Command {
     let mut cmd = Command::new(resolve_exiftool_cmd());
     #[cfg(windows)]
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    cmd.creation_flags(0x08000000);
     cmd
 }
 
@@ -109,7 +96,6 @@ fn is_hdd_involved(source_paths: &[String], output_path: &Path) -> bool {
 
 pub fn check_preflight(output_path: &str) -> PreflightInfo {
     let target = Path::new(output_path);
-
     let mut best_match_len = 0;
     let mut available_bytes = 0;
     let target_str = target.to_string_lossy().to_ascii_lowercase();
@@ -138,10 +124,9 @@ pub fn check_preflight(output_path: &str) -> PreflightInfo {
     }
 }
 
-/// Stamps OS file modification and (on Windows) creation timestamps natively in Rust
-/// without spawning ExifTool.
-fn apply_os_file_times(path: &Path, dt: NaiveDateTime) {
-    let secs = dt.and_utc().timestamp();
+/// Stamps OS modification and (on Windows) creation times from the true UTC instant.
+fn apply_os_file_times(path: &Path, ts: &ResolvedTimestamp) {
+    let secs = ts.utc_dt.and_utc().timestamp();
     if secs <= 0 {
         return;
     }
@@ -190,7 +175,7 @@ struct TakeoutMetadata {
 }
 
 struct ParsedMetadata {
-    timestamp: Option<NaiveDateTime>,
+    timestamp: Option<ResolvedTimestamp>,
     gps: Option<(f64, f64)>,
     description: Option<String>,
     favorited: bool,
@@ -212,7 +197,7 @@ impl ParsedMetadata {
         header: &[u8],
         decisions: &ReviewDecisions,
     ) -> bool {
-        if !is_ext(dest, PHOTO_EXTS) {
+        if !archive::is_photo_path(dest) {
             return false;
         }
         if self.description.is_some()
@@ -221,7 +206,9 @@ impl ParsedMetadata {
         {
             return false;
         }
-        dates::embedded_exif_matches(header, self.timestamp, self.gps)
+        let target_local = self.timestamp.as_ref().map(|t| t.local_dt);
+        let target_offset = self.timestamp.as_ref().and_then(|t| t.offset.as_deref());
+        dates::embedded_exif_matches(header, target_local, target_offset, self.gps)
     }
 }
 
@@ -249,36 +236,37 @@ fn extract_raw_unix(ts: &Option<TakeoutTimestamp>) -> Option<i64> {
 
 fn resolve_sidecar_timestamp(
     meta: &TakeoutMetadata,
+    gps: Option<(f64, f64)>,
     logical_path: &Path,
-    suspicious_rule: &str,
-) -> Option<NaiveDateTime> {
+    decisions: &ReviewDecisions,
+) -> Option<ResolvedTimestamp> {
     let secs = extract_raw_unix(&meta.photo_taken_time)
         .or_else(|| extract_raw_unix(&meta.creation_time))?;
 
     if dates::check_suspicious_unix_timestamp(secs).is_some() {
-        return match suspicious_rule {
-            "write_anyway" => DateTime::from_timestamp(secs, 0).map(|dt| dt.naive_utc()),
+        return match decisions.suspicious_date_rule.as_str() {
+            "write_anyway" => {
+                timezone::resolve_utc_timestamp(secs, gps, &decisions.timezone_mode)
+            }
             "fallback_filename" => dates::parse_date_from_filename(logical_path)
-                .or_else(|| dates::parse_year_from_folder(logical_path)),
+                .or_else(|| dates::parse_year_from_folder(logical_path))
+                .map(timezone::resolve_local_filename_timestamp),
             _ => None,
         };
     }
 
-    DateTime::from_timestamp(secs, 0).map(|dt| dt.naive_utc())
+    timezone::resolve_utc_timestamp(secs, gps, &decisions.timezone_mode)
 }
 
-fn parse_sidecar_entry(
-    json_entry: &ArchiveEntry,
+fn parse_sidecar_raw(
+    raw: &str,
     media_logical_path: &Path,
     decisions: &ReviewDecisions,
-    cache: &mut ZipCache,
 ) -> Option<ParsedMetadata> {
-    let raw = json_entry.read_to_string(cache).ok()?;
-    let meta: TakeoutMetadata = serde_json::from_str(&raw).ok()?;
-
-    let timestamp =
-        resolve_sidecar_timestamp(&meta, media_logical_path, &decisions.suspicious_date_rule);
+    let clean = raw.trim_start_matches('\u{feff}');
+    let meta: TakeoutMetadata = serde_json::from_str(clean).ok()?;
     let gps = valid_gps(&meta.geo_data).or_else(|| valid_gps(&meta.geo_data_exif));
+    let timestamp = resolve_sidecar_timestamp(&meta, gps, media_logical_path, decisions);
 
     let description = meta
         .description
@@ -350,20 +338,38 @@ impl ExifWorker {
         let mut args: Vec<String> = Vec::new();
         let is_qt_video = is_quicktime_video(target_for_type);
 
-        if let Some(dt) = meta.timestamp {
-            let formatted = dt.format("%Y:%m:%d %H:%M:%S").to_string();
+        if let Some(ts) = &meta.timestamp {
+            let local_fmt = ts.local_dt.format("%Y:%m:%d %H:%M:%S").to_string();
+            let utc_fmt = ts.utc_dt.format("%Y:%m:%d %H:%M:%S").to_string();
+
             if is_qt_video {
-                args.push(format!("-QuickTime:CreateDate={}", formatted));
-                args.push(format!("-QuickTime:ModifyDate={}", formatted));
-                args.push(format!("-TrackCreateDate={}", formatted));
-                args.push(format!("-MediaCreateDate={}", formatted));
+                // QuickTime spec stores CreateDate/ModifyDate in UTC;
+                // Keys:CreationDate stores local wall-clock time with offset.
+                args.push(format!("-QuickTime:CreateDate={}", utc_fmt));
+                args.push(format!("-QuickTime:ModifyDate={}", utc_fmt));
+                args.push(format!("-TrackCreateDate={}", utc_fmt));
+                args.push(format!("-MediaCreateDate={}", utc_fmt));
+                if let Some(off) = &ts.offset {
+                    args.push(format!("-Keys:CreationDate={}{}", local_fmt, off));
+                }
             } else {
-                args.push(format!("-DateTimeOriginal={}", formatted));
-                args.push(format!("-CreateDate={}", formatted));
-                args.push(format!("-ModifyDate={}", formatted));
+                args.push(format!("-DateTimeOriginal={}", local_fmt));
+                args.push(format!("-CreateDate={}", local_fmt));
+                args.push(format!("-ModifyDate={}", local_fmt));
+                if let Some(off) = &ts.offset {
+                    args.push(format!("-OffsetTimeOriginal={}", off));
+                    args.push(format!("-OffsetTimeDigitized={}", off));
+                    args.push(format!("-OffsetTime={}", off));
+                }
             }
-            args.push(format!("-FileCreateDate={}", formatted));
-            args.push(format!("-FileModifyDate={}", formatted));
+
+            if let Some(off) = &ts.offset {
+                args.push(format!("-FileCreateDate={}{}", local_fmt, off));
+                args.push(format!("-FileModifyDate={}{}", local_fmt, off));
+            } else {
+                args.push(format!("-FileCreateDate={}", local_fmt));
+                args.push(format!("-FileModifyDate={}", local_fmt));
+            }
         }
 
         if let Some((lat, lon)) = meta.gps {
@@ -473,9 +479,9 @@ impl ExifWorker {
     }
 }
 
-// --- Output path, directory cache & album helpers ---
+// --- Output path, directory cache & album hardlinks ---
 
-fn album_folder_name(logical_path: &Path) -> Option<String> {
+pub fn album_folder_name(logical_path: &Path) -> Option<String> {
     let parent = logical_path.parent()?;
     if parent.as_os_str().is_empty() {
         return None;
@@ -553,7 +559,7 @@ fn reserve_unique_dest(desired: PathBuf, reserved: &Mutex<HashSet<PathBuf>>) -> 
 fn compute_desired_dest(
     logical_path: &Path,
     out_root: &Path,
-    timestamp: Option<NaiveDateTime>,
+    ts: Option<&ResolvedTimestamp>,
     decisions: &ReviewDecisions,
     ext_override: Option<&str>,
 ) -> PathBuf {
@@ -571,10 +577,10 @@ fn compute_desired_dest(
                     return out_root.join("Albums").join(album).join(file_name);
                 }
             }
-            if let Some(dt) = timestamp {
+            if let Some(t) = ts {
                 out_root
-                    .join(format!("{:04}", dt.year()))
-                    .join(format!("{:02}", dt.month()))
+                    .join(format!("{:04}", t.local_dt.year()))
+                    .join(format!("{:02}", t.local_dt.month()))
                     .join(file_name)
             } else {
                 out_root.join("Unknown Date").join(file_name)
@@ -598,10 +604,232 @@ fn compute_desired_dest(
     }
 }
 
+#[derive(Clone)]
+struct AlbumLink {
+    album_name: String,
+    logical_path: PathBuf,
+}
+
+/// Creates album hardlinks **after** ExifTool has finalized `primary_dest`'s inode.
+/// Falls back to `fs::copy` automatically on filesystems that don't support hardlinks (FAT32/exFAT).
+pub fn create_album_hardlink(primary_dest: &Path, album_dest: &Path) -> io::Result<()> {
+    if fs::hard_link(primary_dest, album_dest).is_err() {
+        fs::copy(primary_dest, album_dest)?;
+    }
+    Ok(())
+}
+
+fn materialize_album_links(
+    primary_dest: &Path,
+    links: &[AlbumLink],
+    out_root: &Path,
+    decisions: &ReviewDecisions,
+    reserved: &Mutex<HashSet<PathBuf>>,
+    created_dirs: &Mutex<HashSet<PathBuf>>,
+    hardlinks_created: &AtomicU64,
+) {
+    if links.is_empty() {
+        return;
+    }
+    let final_file_name = primary_dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+
+    for link in links {
+        let desired = if decisions.output_mode == "preserve" {
+            let mut d = out_root.join(&link.logical_path);
+            d.set_file_name(final_file_name);
+            d
+        } else {
+            out_root
+                .join("Albums")
+                .join(&link.album_name)
+                .join(final_file_name)
+        };
+
+        let album_dest = reserve_unique_dest(desired, reserved);
+        if ensure_parent_dir(&album_dest, created_dirs).is_ok()
+            && create_album_hardlink(primary_dest, &album_dest).is_ok()
+        {
+            hardlinks_created.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+// --- Bounded deadlock-free Condvar queue for `.tgz` -> ExifWorker handoff ---
+
+struct TgzPostTask {
+    job_idx: usize,
+    dest: PathBuf,
+    header: Vec<u8>,
+}
+
+struct TgzQueueState {
+    items: VecDeque<TgzPostTask>,
+    active_readers: usize,
+}
+
+struct TgzQueue {
+    state: Mutex<TgzQueueState>,
+    cvar: Condvar,
+    cap: usize,
+}
+
+impl TgzQueue {
+    fn new(active_readers: usize, cap: usize) -> Self {
+        Self {
+            state: Mutex::new(TgzQueueState {
+                items: VecDeque::new(),
+                active_readers,
+            }),
+            cvar: Condvar::new(),
+            cap: cap.max(2),
+        }
+    }
+
+    fn push(&self, task: TgzPostTask) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        while guard.items.len() >= self.cap && !EXPORT_CANCELLED.load(Ordering::Relaxed) {
+            guard = self
+                .cvar
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap()
+                .0;
+        }
+        if EXPORT_CANCELLED.load(Ordering::Relaxed) {
+            return false;
+        }
+        guard.items.push_back(task);
+        self.cvar.notify_one();
+        true
+    }
+
+    fn try_pop(&self) -> Option<TgzPostTask> {
+        let mut guard = self.state.lock().unwrap();
+        let item = guard.items.pop_front();
+        if item.is_some() {
+            self.cvar.notify_all();
+        }
+        item
+    }
+
+    fn wait_pop_or_done(&self) -> Option<TgzPostTask> {
+        let mut guard = self.state.lock().unwrap();
+        loop {
+            if EXPORT_CANCELLED.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(item) = guard.items.pop_front() {
+                self.cvar.notify_all();
+                return Some(item);
+            }
+            if guard.active_readers == 0 {
+                return None;
+            }
+            guard = self
+                .cvar
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap()
+                .0;
+        }
+    }
+
+    fn finish_reader(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.active_readers = guard.active_readers.saturating_sub(1);
+        self.cvar.notify_all();
+    }
+}
+
+struct ReaderGuard<'a>(&'a TgzQueue);
+
+impl Drop for ReaderGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_reader();
+    }
+}
+
 struct ExportJob {
     entry: ArchiveEntry,
     file_name: String,
     metadata: Option<ParsedMetadata>,
+    album_links: Vec<AlbumLink>,
+}
+
+struct ProgressCtx<'a> {
+    app: &'a AppHandle,
+    total: u64,
+    total_bytes: u64,
+    total_work: u64,
+    worker_count: usize,
+    started_at: Instant,
+    completed: &'a AtomicU64,
+    bytes_processed: &'a AtomicU64,
+    work_completed: &'a AtomicU64,
+    last_emit_ms: &'a AtomicU64,
+}
+
+impl ProgressCtx<'_> {
+    fn record(&self, job_size: u64, current_file: &str) {
+        let job_work = job_size.saturating_add(PER_FILE_WORK_OVERHEAD);
+        let done = self.completed.fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes_done = self.bytes_processed.fetch_add(job_size, Ordering::Relaxed) + job_size;
+        let work_done = self.work_completed.fetch_add(job_work, Ordering::Relaxed) + job_work;
+
+        let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        let should_emit = if done == self.total {
+            true
+        } else {
+            let prev = self.last_emit_ms.load(Ordering::Relaxed);
+            elapsed_ms.saturating_sub(prev) >= PROGRESS_EMIT_INTERVAL_MS
+                && self
+                    .last_emit_ms
+                    .compare_exchange(prev, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+        };
+
+        if should_emit {
+            let elapsed = self.started_at.elapsed().as_secs_f64().max(0.05);
+            let fps = done as f64 / elapsed;
+            let mbps = (bytes_done as f64 / 1_048_576.0) / elapsed;
+            let percent = if self.total_work > 0 {
+                ((work_done as f64 / self.total_work as f64) * 100.0).min(100.0)
+            } else {
+                100.0
+            };
+
+            let eta_seconds = if done == self.total {
+                Some(0)
+            } else if (elapsed >= 2.0 && done >= self.worker_count as u64) || elapsed >= 6.0 {
+                let work_rate = work_done as f64 / elapsed;
+                let remaining_work = self.total_work.saturating_sub(work_done) as f64;
+                if work_rate > 1.0 {
+                    Some((remaining_work / work_rate).ceil() as u64)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let _ = self.app.emit(
+                "process-progress",
+                ProcessProgress {
+                    current: done,
+                    total: self.total,
+                    bytes_processed: bytes_done,
+                    total_bytes: self.total_bytes,
+                    percent: (percent * 10.0).round() / 10.0,
+                    current_file: current_file.to_string(),
+                    stage: "Extracting & writing metadata".into(),
+                    files_per_sec: (fps * 10.0).round() / 10.0,
+                    mb_per_sec: (mbps * 10.0).round() / 10.0,
+                    eta_seconds,
+                },
+            );
+        }
+    }
 }
 
 pub fn run_export_sources(
@@ -623,7 +851,7 @@ pub fn run_export_sources(
             bytes_processed: 0,
             total_bytes: 0,
             percent: 0.0,
-            current_file: "Indexing archive sources...".into(),
+            current_file: "Indexing folders & archives...".into(),
             stage: "Preparing export".into(),
             files_per_sec: 0.0,
             mb_per_sec: 0.0,
@@ -631,23 +859,21 @@ pub fn run_export_sources(
         },
     );
 
-    // 1. Collect all entries from folder(s) and/or multiple `.zip` archives
-    let (all_entries, _) = archive::collect_sources(source_paths)?;
+    let use_hardlinks = decisions.album_mode == "hardlink";
+    let need_dedup_groups = decisions.duplicate_rule == "keep_first" || use_hardlinks;
+
+    // 1. Collect entries (and single-pass hash/JSON preload for `.tgz` archives)
+    let collected = archive::collect_sources(source_paths, false, need_dedup_groups)?;
+    let preloaded_jsons = collected.preloaded_jsons;
 
     let mut media_entries: Vec<ArchiveEntry> = Vec::new();
     let mut json_logical_set: HashSet<PathBuf> = HashSet::new();
     let mut json_lookup: HashMap<PathBuf, ArchiveEntry> = HashMap::new();
 
-    for entry in all_entries {
-        if is_media(&entry.logical_path) {
+    for entry in collected.entries {
+        if archive::is_media_path(&entry.logical_path) {
             media_entries.push(entry);
-        } else if entry
-            .logical_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("json"))
-            .unwrap_or(false)
-        {
+        } else if archive::is_json_path(&entry.logical_path) {
             json_logical_set.insert(entry.logical_path.clone());
             json_lookup.insert(entry.logical_path.clone(), entry);
         }
@@ -656,8 +882,11 @@ pub fn run_export_sources(
     let dir_index = matcher::build_json_index(&json_logical_set);
     let skipped_count = Arc::new(AtomicU64::new(0));
 
-    // 2. Shared 3-stage parallel BLAKE3 deduplication (size → 64 KB prefix → full hash)
-    let duplicate_skip_indices: HashSet<usize> = if decisions.duplicate_rule == "keep_first" {
+    // 2. Deduplication + canonical timeline selection for hardlink albums
+    let mut skip_indices: HashSet<usize> = HashSet::new();
+    let mut links_by_primary: HashMap<usize, Vec<AlbumLink>> = HashMap::new();
+
+    if need_dedup_groups {
         let _ = app.emit(
             "process-progress",
             ProcessProgress {
@@ -666,18 +895,72 @@ pub fn run_export_sources(
                 bytes_processed: 0,
                 total_bytes: 0,
                 percent: 0.0,
-                current_file: "Checking byte-exact duplicates (size + 64 KB prefix + BLAKE3)..."
-                    .into(),
+                current_file: "Checking byte-exact duplicates (BLAKE3)...".into(),
                 stage: "Deduplicating".into(),
                 files_per_sec: 0.0,
                 mb_per_sec: 0.0,
                 eta_seconds: None,
             },
         );
-        dedup::find_duplicate_indices(&media_entries)
-    } else {
-        HashSet::new()
-    };
+
+        let groups = dedup::find_duplicate_groups(&media_entries);
+        for group in groups {
+            // Skip trash / zero-byte candidates when electing the canonical primary
+            let eligible: Vec<usize> = group
+                .into_iter()
+                .filter(|&i| {
+                    let e = &media_entries[i];
+                    !(e.size == 0 && decisions.skip_corrupted)
+                        && !(decisions.skip_trash && matcher::is_in_trash_folder(&e.logical_path))
+                })
+                .collect();
+
+            if eligible.is_empty() {
+                continue;
+            }
+
+            // In hardlink mode, prefer a non-album (timeline) entry as canonical primary
+            let primary_idx = if use_hardlinks {
+                eligible
+                    .iter()
+                    .copied()
+                    .find(|&i| album_folder_name(&media_entries[i].logical_path).is_none())
+                    .unwrap_or(eligible[0])
+            } else {
+                eligible[0]
+            };
+
+            let mut seen_albums: HashSet<String> = HashSet::new();
+            if use_hardlinks {
+                if let Some(a) = album_folder_name(&media_entries[primary_idx].logical_path) {
+                    seen_albums.insert(a);
+                }
+            }
+
+            for idx in eligible {
+                if idx == primary_idx {
+                    continue;
+                }
+                if use_hardlinks {
+                    if let Some(album_name) = album_folder_name(&media_entries[idx].logical_path) {
+                        if seen_albums.insert(album_name.clone()) {
+                            links_by_primary.entry(primary_idx).or_default().push(
+                                AlbumLink {
+                                    album_name,
+                                    logical_path: media_entries[idx].logical_path.clone(),
+                                },
+                            );
+                        }
+                        skip_indices.insert(idx);
+                        continue;
+                    }
+                }
+                if decisions.duplicate_rule == "keep_first" {
+                    skip_indices.insert(idx);
+                }
+            }
+        }
+    }
 
     // 3. Parallel job preparation & JSON sidecar parsing
     let _ = app.emit(
@@ -688,7 +971,7 @@ pub fn run_export_sources(
             bytes_processed: 0,
             total_bytes: 0,
             percent: 0.0,
-            current_file: "Parsing JSON sidecars...".into(),
+            current_file: "Parsing JSON sidecars & resolving GPS timezones...".into(),
             stage: "Preparing export".into(),
             files_per_sec: 0.0,
             mb_per_sec: 0.0,
@@ -696,7 +979,7 @@ pub fn run_export_sources(
         },
     );
 
-    let mut jobs: Vec<ExportJob> = media_entries
+    let jobs: Vec<ExportJob> = media_entries
         .into_par_iter()
         .enumerate()
         .map_init(ZipCache::new, |prep_cache, (idx, entry)| {
@@ -721,7 +1004,7 @@ pub fn run_export_sources(
                 return None;
             }
 
-            if duplicate_skip_indices.contains(&idx) {
+            if skip_indices.contains(&idx) {
                 skipped_count.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
@@ -733,21 +1016,40 @@ pub fn run_export_sources(
                 .unwrap_or("unknown")
                 .to_string();
 
+            let mut album_links = links_by_primary.get(&idx).cloned().unwrap_or_default();
+
+            // In year_month / flat + hardlink mode, if an album-only photo has no timeline copy,
+            // it goes into the timeline and hardlinks back into its own album folder.
+            if use_hardlinks && decisions.output_mode != "preserve" {
+                if let Some(self_album) = album_folder_name(&entry.logical_path) {
+                    if !album_links.iter().any(|l| l.album_name == self_album) {
+                        album_links.push(AlbumLink {
+                            album_name: self_album,
+                            logical_path: entry.logical_path.clone(),
+                        });
+                    }
+                }
+            }
+
+            let read_json = |jl: &PathBuf, cache: &mut ZipCache| -> Option<String> {
+                preloaded_jsons
+                    .get(jl)
+                    .cloned()
+                    .or_else(|| json_lookup.get(jl).and_then(|je| je.read_to_string(cache).ok()))
+            };
+
             let detailed =
                 matcher::match_sidecar_detailed(&entry.logical_path, &json_logical_set, &dir_index);
             let metadata: Option<ParsedMetadata> = match detailed {
-                DetailedMatch::Matched(json_logical) => {
-                    json_lookup.get(&json_logical).and_then(|je| {
-                        parse_sidecar_entry(je, &entry.logical_path, decisions, prep_cache)
-                    })
-                }
+                DetailedMatch::Matched(json_logical) => read_json(&json_logical, prep_cache)
+                    .and_then(|raw| parse_sidecar_raw(&raw, &entry.logical_path, decisions)),
                 DetailedMatch::Ambiguous(candidates) => {
                     if decisions.ambiguous_rule == "use_first_match" {
                         candidates
                             .first()
-                            .and_then(|jl| json_lookup.get(jl))
-                            .and_then(|je| {
-                                parse_sidecar_entry(je, &entry.logical_path, decisions, prep_cache)
+                            .and_then(|jl| read_json(jl, prep_cache))
+                            .and_then(|raw| {
+                                parse_sidecar_raw(&raw, &entry.logical_path, decisions)
                             })
                     } else {
                         None
@@ -761,7 +1063,7 @@ pub fn run_export_sources(
                     "parse_filename" => {
                         dates::parse_date_from_filename(&entry.logical_path).map(|dt| {
                             ParsedMetadata {
-                                timestamp: Some(dt),
+                                timestamp: Some(timezone::resolve_local_filename_timestamp(dt)),
                                 gps: None,
                                 description: None,
                                 favorited: false,
@@ -772,7 +1074,7 @@ pub fn run_export_sources(
                     "use_folder_year" => {
                         dates::parse_year_from_folder(&entry.logical_path).map(|dt| {
                             ParsedMetadata {
-                                timestamp: Some(dt),
+                                timestamp: Some(timezone::resolve_local_filename_timestamp(dt)),
                                 gps: None,
                                 description: None,
                                 favorited: false,
@@ -788,6 +1090,7 @@ pub fn run_export_sources(
                 entry,
                 file_name,
                 metadata,
+                album_links,
             })
         })
         .flatten()
@@ -799,6 +1102,7 @@ pub fn run_export_sources(
             exported_count: 0,
             metadata_written: 0,
             skipped_count: skipped_count.load(Ordering::Relaxed),
+            hardlinks_created: 0,
             cancelled: true,
             errors: Vec::new(),
         });
@@ -811,6 +1115,7 @@ pub fn run_export_sources(
             exported_count: 0,
             metadata_written: 0,
             skipped_count: skipped_count.load(Ordering::Relaxed),
+            hardlinks_created: 0,
             cancelled: false,
             errors: Vec::new(),
         });
@@ -822,26 +1127,48 @@ pub fn run_export_sources(
         .map(|j| j.entry.size.saturating_add(PER_FILE_WORK_OVERHEAD))
         .sum();
 
-    // 4. Disk-aware concurrency & scheduling
+    // Partition jobs into random-access (Disk/ZIP) vs sequential (TGZ)
+    let mut disk_zip_indices: Vec<usize> = Vec::new();
+    let mut tgz_plans: HashMap<PathBuf, HashMap<usize, usize>> = HashMap::new();
+
+    for (job_idx, job) in jobs.iter().enumerate() {
+        match &job.entry.source {
+            EntrySource::Tgz {
+                tgz_path,
+                entry_index,
+                ..
+            } => {
+                tgz_plans
+                    .entry(tgz_path.clone())
+                    .or_default()
+                    .insert(*entry_index, job_idx);
+            }
+            _ => disk_zip_indices.push(job_idx),
+        }
+    }
+
+    // 4. Disk-aware concurrency & scheduling for Disk/ZIP jobs
     let on_hdd = is_hdd_involved(source_paths, out_root);
     if on_hdd {
-        jobs.sort_unstable_by(|a, b| match (&a.entry.source, &b.entry.source) {
-            (
-                EntrySource::Zip {
-                    zip_path: za,
-                    entry_index: ia,
-                    ..
-                },
-                EntrySource::Zip {
-                    zip_path: zb,
-                    entry_index: ib,
-                    ..
-                },
-            ) => za.cmp(zb).then_with(|| ia.cmp(ib)),
-            _ => a.entry.logical_path.cmp(&b.entry.logical_path),
+        disk_zip_indices.sort_unstable_by(|&a, &b| {
+            match (&jobs[a].entry.source, &jobs[b].entry.source) {
+                (
+                    EntrySource::Zip {
+                        zip_path: za,
+                        entry_index: ia,
+                        ..
+                    },
+                    EntrySource::Zip {
+                        zip_path: zb,
+                        entry_index: ib,
+                        ..
+                    },
+                ) => za.cmp(zb).then_with(|| ia.cmp(ib)),
+                _ => jobs[a].entry.logical_path.cmp(&jobs[b].entry.logical_path),
+            }
         });
     } else {
-        jobs.sort_unstable_by(|a, b| b.entry.size.cmp(&a.entry.size));
+        disk_zip_indices.sort_unstable_by(|&a, &b| jobs[b].entry.size.cmp(&jobs[a].entry.size));
     }
 
     let worker_count = if on_hdd {
@@ -871,32 +1198,194 @@ pub fn run_export_sources(
     );
 
     let jobs_arc = Arc::new(jobs);
-    let next_idx = Arc::new(AtomicUsize::new(0));
+    let dz_arc = Arc::new(disk_zip_indices);
+    let next_dz_idx = Arc::new(AtomicUsize::new(0));
     let completed = Arc::new(AtomicU64::new(0));
     let bytes_processed = Arc::new(AtomicU64::new(0));
     let work_completed = Arc::new(AtomicU64::new(0));
     let last_emit_ms = Arc::new(AtomicU64::new(0));
     let exported_count = Arc::new(AtomicU64::new(0));
     let metadata_written = Arc::new(AtomicU64::new(0));
+    let hardlinks_created = Arc::new(AtomicU64::new(0));
     let errors = Arc::new(Mutex::new(Vec::<ProcessErrorItem>::new()));
     let reserved_dests = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
     let created_dirs = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+    let tgz_queue = Arc::new(TgzQueue::new(tgz_plans.len(), worker_count * 2));
     let started_at = Instant::now();
 
     let out_root_buf = out_root.to_path_buf();
     let decisions_clone = decisions.clone();
 
     std::thread::scope(|s| {
-        for _ in 0..worker_count {
+        // Spawn one sequential single-pass reader thread per `.tgz`/`.tar.gz` archive
+        for (tgz_path, plan) in tgz_plans {
             let jobs_ref = Arc::clone(&jobs_arc);
-            let next_idx_ref = Arc::clone(&next_idx);
-            let completed_ref = Arc::clone(&completed);
-            let bytes_processed_ref = Arc::clone(&bytes_processed);
-            let work_completed_ref = Arc::clone(&work_completed);
-            let last_emit_ms_ref = Arc::clone(&last_emit_ms);
+            let queue_ref = Arc::clone(&tgz_queue);
             let exported_ref = Arc::clone(&exported_count);
             let meta_ref = Arc::clone(&metadata_written);
             let skipped_ref = Arc::clone(&skipped_count);
+            let hardlinks_ref = Arc::clone(&hardlinks_created);
+            let errors_ref = Arc::clone(&errors);
+            let reserved_ref = Arc::clone(&reserved_dests);
+            let created_dirs_ref = Arc::clone(&created_dirs);
+            let completed_ref = Arc::clone(&completed);
+            let bytes_ref = Arc::clone(&bytes_processed);
+            let work_ref = Arc::clone(&work_completed);
+            let last_emit_ref = Arc::clone(&last_emit_ms);
+            let out_ref = &out_root_buf;
+            let dec_ref = &decisions_clone;
+
+            s.spawn(move || {
+                let _guard = ReaderGuard(&queue_ref);
+                let progress = ProgressCtx {
+                    app,
+                    total,
+                    total_bytes,
+                    total_work,
+                    worker_count,
+                    started_at,
+                    completed: &completed_ref,
+                    bytes_processed: &bytes_ref,
+                    work_completed: &work_ref,
+                    last_emit_ms: &last_emit_ref,
+                };
+
+                let file = match File::open(&tgz_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        errors_ref.lock().unwrap().push(ProcessErrorItem {
+                            file: tgz_path.to_string_lossy().into_owned(),
+                            reason: format!("Cannot open TGZ: {}", e),
+                        });
+                        return;
+                    }
+                };
+                let reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+                let gz = GzDecoder::new(reader);
+                let mut archive = TarArchive::new(gz);
+                let Ok(entries) = archive.entries() else {
+                    return;
+                };
+
+                let mut remaining = plan.len();
+                for (entry_index, entry_res) in entries.enumerate() {
+                    if EXPORT_CANCELLED.load(Ordering::Relaxed) || remaining == 0 {
+                        break;
+                    }
+                    let Ok(mut tar_entry) = entry_res else {
+                        continue;
+                    };
+                    let Some(&job_idx) = plan.get(&entry_index) else {
+                        continue;
+                    };
+                    remaining -= 1;
+
+                    let job = &jobs_ref[job_idx];
+                    let ts = job.metadata.as_ref().and_then(|m| m.timestamp.as_ref());
+                    let entry_size = tar_entry.size();
+
+                    let stream_res = archive::stream_tar_entry_with_header(
+                        &mut tar_entry,
+                        entry_size,
+                        EXIF_HEADER_READ_BYTES,
+                        |header| {
+                            let ext_override = if dec_ref.fix_wrong_extensions {
+                                archive::detect_wrong_extension(&job.entry.logical_path, header)
+                            } else {
+                                None
+                            };
+                            let desired = compute_desired_dest(
+                                &job.entry.logical_path,
+                                out_ref,
+                                ts,
+                                dec_ref,
+                                ext_override,
+                            );
+                            let dest = reserve_unique_dest(desired, &reserved_ref);
+                            ensure_parent_dir(&dest, &created_dirs_ref)?;
+                            Ok(dest)
+                        },
+                    );
+
+                    match stream_res {
+                        Ok((dest, header)) => {
+                            exported_ref.fetch_add(1, Ordering::Relaxed);
+
+                            let needs_exif = job
+                                .metadata
+                                .as_ref()
+                                .map(|m| m.has_writable_fields(dec_ref))
+                                .unwrap_or(false);
+                            let smart_skip = job
+                                .metadata
+                                .as_ref()
+                                .map(|m| m.can_skip_exiftool(&dest, &header, dec_ref))
+                                .unwrap_or(false);
+
+                            if needs_exif && !smart_skip {
+                                if !queue_ref.push(TgzPostTask {
+                                    job_idx,
+                                    dest,
+                                    header,
+                                }) {
+                                    break;
+                                }
+                            } else {
+                                if smart_skip {
+                                    if let Some(t) = ts {
+                                        apply_os_file_times(&dest, t);
+                                    }
+                                    meta_ref.fetch_add(1, Ordering::Relaxed);
+                                }
+                                materialize_album_links(
+                                    &dest,
+                                    &job.album_links,
+                                    out_ref,
+                                    dec_ref,
+                                    &reserved_ref,
+                                    &created_dirs_ref,
+                                    &hardlinks_ref,
+                                );
+                                progress.record(job.entry.size, &job.file_name);
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                            if dec_ref.skip_corrupted {
+                                skipped_ref.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                errors_ref.lock().unwrap().push(ProcessErrorItem {
+                                    file: job.file_name.clone(),
+                                    reason: "Unreadable or corrupted TGZ entry".into(),
+                                });
+                            }
+                            progress.record(job.entry.size, &job.file_name);
+                        }
+                        Err(e) => {
+                            errors_ref.lock().unwrap().push(ProcessErrorItem {
+                                file: job.file_name.clone(),
+                                reason: format!("Export failed: {}", e),
+                            });
+                            progress.record(job.entry.size, &job.file_name);
+                        }
+                    }
+                }
+            });
+        }
+
+        // Spawn ExifWorker pool handling both Disk/ZIP jobs and extracted TGZ metadata tasks
+        for _ in 0..worker_count {
+            let jobs_ref = Arc::clone(&jobs_arc);
+            let dz_ref = Arc::clone(&dz_arc);
+            let next_dz_ref = Arc::clone(&next_dz_idx);
+            let queue_ref = Arc::clone(&tgz_queue);
+            let completed_ref = Arc::clone(&completed);
+            let bytes_ref = Arc::clone(&bytes_processed);
+            let work_ref = Arc::clone(&work_completed);
+            let last_emit_ref = Arc::clone(&last_emit_ms);
+            let exported_ref = Arc::clone(&exported_count);
+            let meta_ref = Arc::clone(&metadata_written);
+            let skipped_ref = Arc::clone(&skipped_count);
+            let hardlinks_ref = Arc::clone(&hardlinks_created);
             let errors_ref = Arc::clone(&errors);
             let reserved_ref = Arc::clone(&reserved_dests);
             let created_dirs_ref = Arc::clone(&created_dirs);
@@ -906,78 +1395,128 @@ pub fn run_export_sources(
             s.spawn(move || {
                 let mut exif_worker = ExifWorker::spawn();
                 let mut zip_cache = ZipCache::new();
+                let progress = ProgressCtx {
+                    app,
+                    total,
+                    total_bytes,
+                    total_work,
+                    worker_count,
+                    started_at,
+                    completed: &completed_ref,
+                    bytes_processed: &bytes_ref,
+                    work_completed: &work_ref,
+                    last_emit_ms: &last_emit_ref,
+                };
 
                 loop {
                     if EXPORT_CANCELLED.load(Ordering::Relaxed) {
                         break;
                     }
 
-                    let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
-                    if idx >= jobs_ref.len() {
-                        break;
+                    // Prioritize ready TGZ metadata writes so extracted files clear quickly
+                    if let Some(task) = queue_ref.try_pop() {
+                        let job = &jobs_ref[task.job_idx];
+                        let ts = job.metadata.as_ref().and_then(|m| m.timestamp.as_ref());
+                        let wrote = match (&job.metadata, exif_worker.as_mut()) {
+                            (Some(meta), Some(worker)) => {
+                                worker.write_metadata_in_place(&task.dest, meta, dec_ref)
+                            }
+                            _ => false,
+                        };
+                        if wrote {
+                            meta_ref.fetch_add(1, Ordering::Relaxed);
+                        } else if let Some(t) = ts {
+                            apply_os_file_times(&task.dest, t);
+                        }
+                        let _ = task.header;
+                        materialize_album_links(
+                            &task.dest,
+                            &job.album_links,
+                            out_ref,
+                            dec_ref,
+                            &reserved_ref,
+                            &created_dirs_ref,
+                            &hardlinks_ref,
+                        );
+                        progress.record(job.entry.size, &job.file_name);
+                        continue;
                     }
 
-                    let job = &jobs_ref[idx];
-                    let ts = job.metadata.as_ref().and_then(|m| m.timestamp);
-                    let job_size = job.entry.size;
-                    let job_work = job_size.saturating_add(PER_FILE_WORK_OVERHEAD);
+                    // Grab next Disk or ZIP job
+                    let dz_pos = next_dz_ref.fetch_add(1, Ordering::Relaxed);
+                    if dz_pos < dz_ref.len() {
+                        let job = &jobs_ref[dz_ref[dz_pos]];
+                        let ts = job.metadata.as_ref().and_then(|m| m.timestamp.as_ref());
 
-                    match &job.entry.source {
-                        EntrySource::Disk(src_path) => {
-                            match job.entry.read_prefix(EXIF_HEADER_READ_BYTES, &mut zip_cache) {
-                                Ok(header) if !header.is_empty() => {
-                                    let ext_override = if dec_ref.fix_wrong_extensions {
-                                        archive::detect_wrong_extension(
+                        match &job.entry.source {
+                            EntrySource::Disk(src_path) => {
+                                match job.entry.read_prefix(EXIF_HEADER_READ_BYTES, &mut zip_cache)
+                                {
+                                    Ok(header) if !header.is_empty() => {
+                                        let ext_override = if dec_ref.fix_wrong_extensions {
+                                            archive::detect_wrong_extension(
+                                                &job.entry.logical_path,
+                                                &header,
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        let desired = compute_desired_dest(
                                             &job.entry.logical_path,
-                                            &header,
-                                        )
-                                    } else {
-                                        None
-                                    };
+                                            out_ref,
+                                            ts,
+                                            dec_ref,
+                                            ext_override,
+                                        );
+                                        let dest = reserve_unique_dest(desired, &reserved_ref);
 
-                                    let desired = compute_desired_dest(
-                                        &job.entry.logical_path,
-                                        out_ref,
-                                        ts,
-                                        dec_ref,
-                                        ext_override,
-                                    );
-                                    let dest = reserve_unique_dest(desired, &reserved_ref);
+                                        if let Err(e) = ensure_parent_dir(&dest, &created_dirs_ref)
+                                        {
+                                            errors_ref.lock().unwrap().push(ProcessErrorItem {
+                                                file: job.file_name.clone(),
+                                                reason: format!("Could not create folder: {}", e),
+                                            });
+                                        } else {
+                                            let needs_exif = job
+                                                .metadata
+                                                .as_ref()
+                                                .map(|m| m.has_writable_fields(dec_ref))
+                                                .unwrap_or(false);
+                                            let smart_skip = job
+                                                .metadata
+                                                .as_ref()
+                                                .map(|m| {
+                                                    m.can_skip_exiftool(&dest, &header, dec_ref)
+                                                })
+                                                .unwrap_or(false);
 
-                                    if let Err(e) = ensure_parent_dir(&dest, &created_dirs_ref) {
-                                        errors_ref.lock().unwrap().push(ProcessErrorItem {
-                                            file: job.file_name.clone(),
-                                            reason: format!("Could not create folder: {}", e),
-                                        });
-                                    } else {
-                                        let needs_exif = job
-                                            .metadata
-                                            .as_ref()
-                                            .map(|m| m.has_writable_fields(dec_ref))
-                                            .unwrap_or(false);
-                                        let smart_skip = job
-                                            .metadata
-                                            .as_ref()
-                                            .map(|m| m.can_skip_exiftool(&dest, &header, dec_ref))
-                                            .unwrap_or(false);
-
-                                        let mut copied_via_exiftool = false;
-                                        if needs_exif && !smart_skip && ext_override.is_none() {
-                                            if let (Some(meta), Some(worker)) =
-                                                (&job.metadata, exif_worker.as_mut())
-                                            {
-                                                if worker.write_metadata_to_output(
-                                                    src_path, &dest, meta, dec_ref,
-                                                ) {
-                                                    copied_via_exiftool = true;
-                                                    exported_ref.fetch_add(1, Ordering::Relaxed);
-                                                    meta_ref.fetch_add(1, Ordering::Relaxed);
+                                            let mut copied_via_exiftool = false;
+                                            if needs_exif && !smart_skip && ext_override.is_none() {
+                                                if let (Some(meta), Some(worker)) =
+                                                    (&job.metadata, exif_worker.as_mut())
+                                                {
+                                                    if worker.write_metadata_to_output(
+                                                        src_path, &dest, meta, dec_ref,
+                                                    ) {
+                                                        copied_via_exiftool = true;
+                                                        exported_ref
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                        meta_ref.fetch_add(1, Ordering::Relaxed);
+                                                    }
                                                 }
                                             }
-                                        }
 
-                                        if !copied_via_exiftool {
-                                            if let Err(e) = fs::copy(src_path, &dest) {
+                                            if copied_via_exiftool {
+                                                materialize_album_links(
+                                                    &dest,
+                                                    &job.album_links,
+                                                    out_ref,
+                                                    dec_ref,
+                                                    &reserved_ref,
+                                                    &created_dirs_ref,
+                                                    &hardlinks_ref,
+                                                );
+                                            } else if let Err(e) = fs::copy(src_path, &dest) {
                                                 errors_ref.lock().unwrap().push(ProcessErrorItem {
                                                     file: job.file_name.clone(),
                                                     reason: format!("Export failed: {}", e),
@@ -986,8 +1525,8 @@ pub fn run_export_sources(
                                                 exported_ref.fetch_add(1, Ordering::Relaxed);
 
                                                 if smart_skip {
-                                                    if let Some(dt) = ts {
-                                                        apply_os_file_times(&dest, dt);
+                                                    if let Some(t) = ts {
+                                                        apply_os_file_times(&dest, t);
                                                     }
                                                     meta_ref.fetch_add(1, Ordering::Relaxed);
                                                 } else if needs_exif && ext_override.is_some() {
@@ -1003,170 +1542,160 @@ pub fn run_export_sources(
                                                     };
                                                     if wrote {
                                                         meta_ref.fetch_add(1, Ordering::Relaxed);
-                                                    } else if let Some(dt) = ts {
-                                                        apply_os_file_times(&dest, dt);
+                                                    } else if let Some(t) = ts {
+                                                        apply_os_file_times(&dest, t);
                                                     }
-                                                } else if let Some(dt) = ts {
-                                                    apply_os_file_times(&dest, dt);
+                                                } else if let Some(t) = ts {
+                                                    apply_os_file_times(&dest, t);
                                                 }
+
+                                                materialize_album_links(
+                                                    &dest,
+                                                    &job.album_links,
+                                                    out_ref,
+                                                    dec_ref,
+                                                    &reserved_ref,
+                                                    &created_dirs_ref,
+                                                    &hardlinks_ref,
+                                                );
                                             }
                                         }
                                     }
-                                }
-                                _ => {
-                                    if dec_ref.skip_corrupted {
-                                        skipped_ref.fetch_add(1, Ordering::Relaxed);
-                                    } else {
-                                        errors_ref.lock().unwrap().push(ProcessErrorItem {
-                                            file: job.file_name.clone(),
-                                            reason: "Unreadable or corrupted file".into(),
-                                        });
+                                    _ => {
+                                        if dec_ref.skip_corrupted {
+                                            skipped_ref.fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            errors_ref.lock().unwrap().push(ProcessErrorItem {
+                                                file: job.file_name.clone(),
+                                                reason: "Unreadable or corrupted file".into(),
+                                            });
+                                        }
                                     }
                                 }
                             }
-                        }
-                        EntrySource::Zip { .. } => {
-                            let stream_res = job.entry.stream_zip_with_header(
-                                EXIF_HEADER_READ_BYTES,
-                                &mut zip_cache,
-                                |header| {
-                                    let ext_override = if dec_ref.fix_wrong_extensions {
-                                        archive::detect_wrong_extension(
-                                            &job.entry.logical_path,
-                                            header,
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                    let desired = compute_desired_dest(
-                                        &job.entry.logical_path,
-                                        out_ref,
-                                        ts,
-                                        dec_ref,
-                                        ext_override,
-                                    );
-                                    let dest = reserve_unique_dest(desired, &reserved_ref);
-                                    ensure_parent_dir(&dest, &created_dirs_ref)?;
-                                    Ok(dest)
-                                },
-                            );
-
-                            match stream_res {
-                                Ok((dest, header)) => {
-                                    exported_ref.fetch_add(1, Ordering::Relaxed);
-
-                                    let needs_exif = job
-                                        .metadata
-                                        .as_ref()
-                                        .map(|m| m.has_writable_fields(dec_ref))
-                                        .unwrap_or(false);
-                                    let smart_skip = job
-                                        .metadata
-                                        .as_ref()
-                                        .map(|m| m.can_skip_exiftool(&dest, &header, dec_ref))
-                                        .unwrap_or(false);
-
-                                    if smart_skip {
-                                        if let Some(dt) = ts {
-                                            apply_os_file_times(&dest, dt);
-                                        }
-                                        meta_ref.fetch_add(1, Ordering::Relaxed);
-                                    } else if needs_exif {
-                                        let wrote = match (&job.metadata, exif_worker.as_mut()) {
-                                            (Some(meta), Some(worker)) => worker
-                                                .write_metadata_in_place(&dest, meta, dec_ref),
-                                            _ => false,
+                            EntrySource::Zip { .. } => {
+                                let stream_res = job.entry.stream_zip_with_header(
+                                    EXIF_HEADER_READ_BYTES,
+                                    &mut zip_cache,
+                                    |header| {
+                                        let ext_override = if dec_ref.fix_wrong_extensions {
+                                            archive::detect_wrong_extension(
+                                                &job.entry.logical_path,
+                                                header,
+                                            )
+                                        } else {
+                                            None
                                         };
-                                        if wrote {
+                                        let desired = compute_desired_dest(
+                                            &job.entry.logical_path,
+                                            out_ref,
+                                            ts,
+                                            dec_ref,
+                                            ext_override,
+                                        );
+                                        let dest = reserve_unique_dest(desired, &reserved_ref);
+                                        ensure_parent_dir(&dest, &created_dirs_ref)?;
+                                        Ok(dest)
+                                    },
+                                );
+
+                                match stream_res {
+                                    Ok((dest, header)) => {
+                                        exported_ref.fetch_add(1, Ordering::Relaxed);
+
+                                        let needs_exif = job
+                                            .metadata
+                                            .as_ref()
+                                            .map(|m| m.has_writable_fields(dec_ref))
+                                            .unwrap_or(false);
+                                        let smart_skip = job
+                                            .metadata
+                                            .as_ref()
+                                            .map(|m| m.can_skip_exiftool(&dest, &header, dec_ref))
+                                            .unwrap_or(false);
+
+                                        if smart_skip {
+                                            if let Some(t) = ts {
+                                                apply_os_file_times(&dest, t);
+                                            }
                                             meta_ref.fetch_add(1, Ordering::Relaxed);
-                                        } else if let Some(dt) = ts {
-                                            apply_os_file_times(&dest, dt);
+                                        } else if needs_exif {
+                                            let wrote = match (&job.metadata, exif_worker.as_mut())
+                                            {
+                                                (Some(meta), Some(worker)) => worker
+                                                    .write_metadata_in_place(&dest, meta, dec_ref),
+                                                _ => false,
+                                            };
+                                            if wrote {
+                                                meta_ref.fetch_add(1, Ordering::Relaxed);
+                                            } else if let Some(t) = ts {
+                                                apply_os_file_times(&dest, t);
+                                            }
+                                        }
+
+                                        materialize_album_links(
+                                            &dest,
+                                            &job.album_links,
+                                            out_ref,
+                                            dec_ref,
+                                            &reserved_ref,
+                                            &created_dirs_ref,
+                                            &hardlinks_ref,
+                                        );
+                                    }
+                                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                                        if dec_ref.skip_corrupted {
+                                            skipped_ref.fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            errors_ref.lock().unwrap().push(ProcessErrorItem {
+                                                file: job.file_name.clone(),
+                                                reason: "Unreadable or corrupted ZIP entry".into(),
+                                            });
                                         }
                                     }
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                                    if dec_ref.skip_corrupted {
-                                        skipped_ref.fetch_add(1, Ordering::Relaxed);
-                                    } else {
+                                    Err(e) => {
                                         errors_ref.lock().unwrap().push(ProcessErrorItem {
                                             file: job.file_name.clone(),
-                                            reason: "Unreadable or corrupted ZIP entry".into(),
+                                            reason: format!("Export failed: {}", e),
                                         });
                                     }
                                 }
-                                Err(e) => {
-                                    errors_ref.lock().unwrap().push(ProcessErrorItem {
-                                        file: job.file_name.clone(),
-                                        reason: format!("Export failed: {}", e),
-                                    });
-                                }
                             }
+                            EntrySource::Tgz { .. } => {}
                         }
+
+                        progress.record(job.entry.size, &job.file_name);
+                        continue;
                     }
 
-                    // Unified work-weighted progress & 250 ms throttled telemetry
-                    let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                    let bytes_done =
-                        bytes_processed_ref.fetch_add(job_size, Ordering::Relaxed) + job_size;
-                    let work_done =
-                        work_completed_ref.fetch_add(job_work, Ordering::Relaxed) + job_work;
-
-                    let elapsed_ms = started_at.elapsed().as_millis() as u64;
-                    let should_emit = if done == total {
-                        true
-                    } else {
-                        let prev = last_emit_ms_ref.load(Ordering::Relaxed);
-                        elapsed_ms.saturating_sub(prev) >= PROGRESS_EMIT_INTERVAL_MS
-                            && last_emit_ms_ref
-                                .compare_exchange(
-                                    prev,
-                                    elapsed_ms,
-                                    Ordering::Relaxed,
-                                    Ordering::Relaxed,
-                                )
-                                .is_ok()
-                    };
-
-                    if should_emit {
-                        let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
-                        let fps = done as f64 / elapsed;
-                        let mbps = (bytes_done as f64 / 1_048_576.0) / elapsed;
-                        let percent = if total_work > 0 {
-                            ((work_done as f64 / total_work as f64) * 100.0).min(100.0)
-                        } else {
-                            100.0
-                        };
-
-                        let eta_seconds = if done == total {
-                            Some(0)
-                        } else if (elapsed >= 2.0 && done >= worker_count as u64) || elapsed >= 6.0
-                        {
-                            let work_rate = work_done as f64 / elapsed;
-                            let remaining_work = total_work.saturating_sub(work_done) as f64;
-                            if work_rate > 1.0 {
-                                Some((remaining_work / work_rate).ceil() as u64)
-                            } else {
-                                None
+                    // No Disk/ZIP jobs left: wait for remaining TGZ metadata tasks or finish
+                    if let Some(task) = queue_ref.wait_pop_or_done() {
+                        let job = &jobs_ref[task.job_idx];
+                        let ts = job.metadata.as_ref().and_then(|m| m.timestamp.as_ref());
+                        let wrote = match (&job.metadata, exif_worker.as_mut()) {
+                            (Some(meta), Some(worker)) => {
+                                worker.write_metadata_in_place(&task.dest, meta, dec_ref)
                             }
-                        } else {
-                            None
+                            _ => false,
                         };
-
-                        let _ = app.emit(
-                            "process-progress",
-                            ProcessProgress {
-                                current: done,
-                                total,
-                                bytes_processed: bytes_done,
-                                total_bytes,
-                                percent: (percent * 10.0).round() / 10.0,
-                                current_file: job.file_name.clone(),
-                                stage: "Extracting & writing metadata".into(),
-                                files_per_sec: (fps * 10.0).round() / 10.0,
-                                mb_per_sec: (mbps * 10.0).round() / 10.0,
-                                eta_seconds,
-                            },
+                        if wrote {
+                            meta_ref.fetch_add(1, Ordering::Relaxed);
+                        } else if let Some(t) = ts {
+                            apply_os_file_times(&task.dest, t);
+                        }
+                        let _ = task.header;
+                        materialize_album_links(
+                            &task.dest,
+                            &job.album_links,
+                            out_ref,
+                            dec_ref,
+                            &reserved_ref,
+                            &created_dirs_ref,
+                            &hardlinks_ref,
                         );
+                        progress.record(job.entry.size, &job.file_name);
+                    } else {
+                        break;
                     }
                 }
 
@@ -1188,6 +1717,7 @@ pub fn run_export_sources(
         exported_count: exported_count.load(Ordering::Relaxed),
         metadata_written: metadata_written.load(Ordering::Relaxed),
         skipped_count: skipped_count.load(Ordering::Relaxed),
+        hardlinks_created: hardlinks_created.load(Ordering::Relaxed),
         cancelled: was_cancelled,
         errors: final_errors,
     })

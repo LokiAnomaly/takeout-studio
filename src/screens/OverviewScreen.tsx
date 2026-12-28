@@ -21,6 +21,16 @@ function formatBytes(bytes: number): string {
   return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
 }
 
+const SOURCE_MODE_LABELS: Record<string, string> = {
+  folder: "Folder",
+  multi_folder: "Multi-Folder",
+  zip: "ZIP Archive",
+  multi_zip: "Multi-ZIP",
+  tgz: "TGZ Archive",
+  multi_tgz: "Multi-TGZ",
+  mixed: "Mixed Sources",
+};
+
 export function OverviewScreen() {
   const { scanSummary, setActiveNav } = useWorkspaceStore();
 
@@ -34,9 +44,10 @@ export function OverviewScreen() {
           No Takeout archive loaded
         </h1>
         <p className="text-sm text-[var(--text-secondary)]">
-          Select an extracted Google Photos Takeout folder or multiple{" "}
-          <code>.zip</code> archives to scan media files, pair JSON metadata
-          across parts, and audit any flagged items before exporting.
+          Select extracted Google Photos Takeout folder(s), <code>.zip</code>,
+          or <code>.tgz</code> / <code>.tar.gz</code> archives to scan media,
+          pair JSON metadata across parts, and audit flagged items before
+          exporting.
         </p>
         <button
           onClick={() => setActiveNav("import")}
@@ -57,6 +68,10 @@ export function OverviewScreen() {
     scanSummary.ambiguousMatches +
     scanSummary.wrongExtensionsFound +
     corruptedAndSuspicious;
+
+  const sourceModeLabel =
+    SOURCE_MODE_LABELS[scanSummary.sourceMode] ??
+    (scanSummary.isZipArchive ? "Archive" : "Folder");
 
   const reviewFindings = [
     {
@@ -103,7 +118,7 @@ export function OverviewScreen() {
   return (
     <div className="w-full flex-1 flex flex-col justify-between gap-6">
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        {/* Left 2 Columns: Summary + Review Findings */}
+        {/* Left 2 Columns */}
         <div className="lg:col-span-2 space-y-5">
           <div className="flex items-start justify-between gap-4">
             <div>
@@ -119,7 +134,6 @@ export function OverviewScreen() {
             </span>
           </div>
 
-          {/* 4 KPI Cards */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             {[
               {
@@ -153,13 +167,14 @@ export function OverviewScreen() {
                     <span>{stat.label}</span>
                     <Icon className="w-3.5 h-3.5 shrink-0" />
                   </div>
-                  <div className="text-xl font-semibold">{stat.value}</div>
+                  <div className="text-xl font-semibold tabular-nums">
+                    {stat.value}
+                  </div>
                 </div>
               );
             })}
           </div>
 
-          {/* Review Findings Card */}
           <div className="liquid-glass rounded-2xl p-5 space-y-3">
             <div>
               <h2 className="text-sm font-semibold">Review findings</h2>
@@ -188,7 +203,7 @@ export function OverviewScreen() {
                         </div>
                       </div>
                     </div>
-                    <span className="text-sm font-semibold shrink-0">
+                    <span className="text-sm font-semibold tabular-nums shrink-0">
                       {item.count.toLocaleString()}
                     </span>
                   </div>
@@ -198,7 +213,7 @@ export function OverviewScreen() {
           </div>
         </div>
 
-        {/* Right Column: Imported Archive Details */}
+        {/* Right Column */}
         <div className="liquid-glass rounded-2xl p-5 space-y-5 h-fit">
           <h2 className="text-sm font-semibold">Imported archive</h2>
 
@@ -207,7 +222,7 @@ export function OverviewScreen() {
               <div className="text-xs text-[var(--text-muted)]">
                 Total media
               </div>
-              <div className="text-sm font-semibold mt-0.5">
+              <div className="text-sm font-semibold tabular-nums mt-0.5">
                 {totalMedia.toLocaleString()}
               </div>
             </div>
@@ -215,13 +230,13 @@ export function OverviewScreen() {
               <div className="text-xs text-[var(--text-muted)]">
                 Archive size
               </div>
-              <div className="text-sm font-semibold mt-0.5">
+              <div className="text-sm font-semibold tabular-nums mt-0.5">
                 {formatBytes(scanSummary.totalBytes)}
               </div>
             </div>
             <div>
               <div className="text-xs text-[var(--text-muted)]">Albums</div>
-              <div className="text-sm font-semibold mt-0.5">
+              <div className="text-sm font-semibold tabular-nums mt-0.5">
                 {scanSummary.albumsFound.toLocaleString()}
               </div>
             </div>
@@ -229,7 +244,7 @@ export function OverviewScreen() {
               <div className="text-xs text-[var(--text-muted)]">
                 JSON sidecars
               </div>
-              <div className="text-sm font-semibold mt-0.5">
+              <div className="text-sm font-semibold tabular-nums mt-0.5">
                 {scanSummary.jsonSidecars.toLocaleString()}
               </div>
             </div>
@@ -237,27 +252,31 @@ export function OverviewScreen() {
               <div className="text-xs text-[var(--text-muted)]">
                 Ignored / non-media
               </div>
-              <div className="text-sm font-semibold mt-0.5">
+              <div className="text-sm font-semibold tabular-nums mt-0.5">
                 {scanSummary.ignoredFiles.toLocaleString()}
               </div>
             </div>
             <div>
-              <div className="text-xs text-[var(--text-muted)]">Source mode</div>
+              <div className="text-xs text-[var(--text-muted)]">
+                Source mode
+              </div>
               <div className="text-sm font-semibold mt-0.5">
-                {scanSummary.isZipArchive ? "Multi-ZIP" : "Folder"}
+                {sourceModeLabel}
               </div>
             </div>
           </div>
 
           <div className="pt-4 border-t border-[var(--border-hairline)] space-y-1">
             <div className="text-xs text-[var(--text-muted)]">
-              {scanSummary.isZipArchive
-                ? "Source archives (read-only)"
+              {scanSummary.sourcePaths.length > 1
+                ? "Source paths (read-only)"
+                : scanSummary.isZipArchive
+                ? "Source archive (read-only)"
                 : "Source folder (read-only)"}
             </div>
             <div
               className="text-xs font-mono text-[var(--text-secondary)] break-all"
-              title={scanSummary.sourcePath}
+              title={scanSummary.sourcePaths.join("\n")}
             >
               {scanSummary.sourcePath}
             </div>
@@ -265,7 +284,6 @@ export function OverviewScreen() {
         </div>
       </div>
 
-      {/* Unified Next-Step Footer */}
       <div className="flex items-center justify-between gap-4 pt-4 border-t border-[var(--border-hairline)]">
         <span className="text-xs text-[var(--text-muted)]">
           {needsAttention.toLocaleString()} item(s) flagged. Set your resolution

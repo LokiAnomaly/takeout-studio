@@ -1,11 +1,49 @@
+use crate::dates;
+use flate2::read::GzDecoder;
 use jwalk::WalkDir;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use tar::Archive as TarArchive;
 use zip::ZipArchive;
 
-const IO_BUF_CAPACITY: usize = 256 * 1024; // 256 KB buffered I/O
+const IO_BUF_CAPACITY: usize = 256 * 1024;
+const MAX_PRELOADED_JSON_BYTES: u64 = 2 * 1024 * 1024; // 2 MB cap per JSON sidecar
+const HEADER_AUDIT_BYTES: usize = 65_536;
+
+pub const PHOTO_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff", "dng", "raw",
+];
+pub const VIDEO_EXTS: &[&str] = &[
+    "mp4", "mov", "m4v", "mkv", "avi", "webm", "3gp", "mts", "wmv",
+];
+
+pub fn is_ext(path: &Path, list: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| list.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+pub fn is_photo_path(path: &Path) -> bool {
+    is_ext(path, PHOTO_EXTS)
+}
+
+pub fn is_video_path(path: &Path) -> bool {
+    is_ext(path, VIDEO_EXTS)
+}
+
+pub fn is_media_path(path: &Path) -> bool {
+    is_photo_path(path) || is_video_path(path)
+}
+
+pub fn is_json_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false)
+}
 
 #[derive(Debug, Clone)]
 pub enum EntrySource {
@@ -15,15 +53,39 @@ pub enum EntrySource {
         entry_name: String,
         entry_index: usize,
     },
+    Tgz {
+        tgz_path: PathBuf,
+        entry_name: String,
+        entry_index: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct ArchiveEntry {
-    /// Normalized logical path relative to the archive/folder root.
-    /// Shared across multiple ZIPs so cross-ZIP JSON sidecar matching works seamlessly.
+    /// Canonical logical path shared across multiple folders, ZIPs, and TGZs.
     pub logical_path: PathBuf,
     pub size: u64,
     pub source: EntrySource,
+    /// Precomputed full BLAKE3 hash populated during single-pass `.tgz`/`.tar.gz` reading.
+    pub precomputed_hash: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TgzMediaAudit {
+    pub wrong_extension: Option<String>,
+    pub has_exif_date: bool,
+    pub unreadable: bool,
+}
+
+pub struct CollectedSources {
+    pub entries: Vec<ArchiveEntry>,
+    pub contains_archive: bool,
+    pub folder_count: usize,
+    pub zip_count: usize,
+    pub tgz_count: usize,
+    pub source_mode: String,
+    pub preloaded_jsons: HashMap<PathBuf, String>,
+    pub tgz_audits: HashMap<(PathBuf, usize), TgzMediaAudit>,
 }
 
 pub type ZipCache = HashMap<PathBuf, ZipArchive<BufReader<File>>>;
@@ -37,11 +99,22 @@ impl ArchiveEntry {
                 entry_name,
                 ..
             } => {
-                let zip_name = zip_path
+                let name = zip_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("archive.zip");
-                format!("{} :: {}", zip_name, entry_name)
+                format!("{} :: {}", name, entry_name)
+            }
+            EntrySource::Tgz {
+                tgz_path,
+                entry_name,
+                ..
+            } => {
+                let name = tgz_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("archive.tgz");
+                format!("{} :: {}", name, entry_name)
             }
         }
     }
@@ -85,6 +158,10 @@ impl ArchiveEntry {
                 buf.truncate(total);
                 Ok(buf)
             }
+            EntrySource::Tgz { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Random prefix read is not used on sequential TGZ entries",
+            )),
         }
     }
 
@@ -104,10 +181,18 @@ impl ArchiveEntry {
                 entry.read_to_string(&mut s)?;
                 Ok(s)
             }
+            EntrySource::Tgz { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TGZ JSON sidecars are served from preloaded_jsons",
+            )),
         }
     }
 
     pub fn hash_full(&self, cache: &mut ZipCache) -> Option<[u8; 32]> {
+        if let Some(h) = self.precomputed_hash {
+            return Some(h);
+        }
+
         let mut hasher = blake3::Hasher::new();
         let mut buf = [0u8; 131_072];
 
@@ -138,15 +223,14 @@ impl ArchiveEntry {
                     hasher.update(&buf[..n]);
                 }
             }
+            EntrySource::Tgz { .. } => return None,
         }
 
         Some(*hasher.finalize().as_bytes())
     }
 
-    /// Single-pass buffered ZIP extraction:
-    /// Opens the ZIP entry once via `by_index`, reads up to `header_bytes` for magic-byte
-    /// extension detection & EXIF inspection, resolves the destination via `prepare_dest`,
-    /// writes the header + remaining stream to a 256 KB `BufWriter`, and returns `(dest, header)`.
+    /// Single-pass buffered ZIP extraction: opens entry via `by_index`, reads header,
+    /// computes final destination via `prepare_dest`, writes header + stream to a 256 KB `BufWriter`.
     pub fn stream_zip_with_header<F>(
         &self,
         header_bytes: usize,
@@ -195,12 +279,52 @@ impl ArchiveEntry {
 
                 Ok((dest, header))
             }
-            EntrySource::Disk(_) => Err(io::Error::new(
+            _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "stream_zip_with_header called on a disk entry",
+                "stream_zip_with_header called on a non-ZIP entry",
             )),
         }
     }
+}
+
+/// Streams a single already-open `tar::Entry` to disk using a 256 KB `BufWriter`
+/// while returning `(dest, header)`.
+pub fn stream_tar_entry_with_header<R: Read, F>(
+    entry: &mut tar::Entry<'_, R>,
+    entry_size: u64,
+    header_bytes: usize,
+    prepare_dest: F,
+) -> io::Result<(PathBuf, Vec<u8>)>
+where
+    F: FnOnce(&[u8]) -> io::Result<PathBuf>,
+{
+    let cap = header_bytes.min(entry_size as usize);
+    let mut header = vec![0u8; cap];
+    let mut total = 0;
+    while total < cap {
+        let n = entry.read(&mut header[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    header.truncate(total);
+
+    if header.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Empty or unreadable TGZ entry",
+        ));
+    }
+
+    let dest = prepare_dest(&header)?;
+    let out_file = File::create(&dest)?;
+    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, out_file);
+    writer.write_all(&header)?;
+    io::copy(entry, &mut writer)?;
+    writer.flush()?;
+
+    Ok((dest, header))
 }
 
 fn get_or_open_zip<'a>(
@@ -226,15 +350,165 @@ pub fn is_zip_file(path: &Path) -> bool {
             .unwrap_or(false)
 }
 
-/// Collects all entries across one or more extracted folders and/or `.zip` archives.
-/// Returns `(entries, contains_zip)`.
-pub fn collect_sources(paths: &[String]) -> Result<(Vec<ArchiveEntry>, bool), String> {
+pub fn is_tgz_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase())
+        .unwrap_or_default();
+    lower.ends_with(".tgz") || lower.ends_with(".tar.gz")
+}
+
+/// Guards against Tar Slip (`..`, absolute roots, Windows prefixes) identically to `zip::enclosed_name`.
+pub fn sanitize_tar_path(raw: &Path) -> Option<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            Component::Normal(c) => clean.push(c),
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Normalizes logical paths across multiple folders (e.g., `Takeout`, `Takeout 2`,
+/// `Takeout/Google Photos`), `.zip`, and `.tgz` archives into a unified namespace
+/// (`Takeout/Google Photos/...`) so cross-source JSON matching works seamlessly.
+pub fn normalize_logical_path(rel: &Path, root_folder_name: Option<&str>) -> PathBuf {
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => os.to_str().map(|s| s.to_string()),
+            _ => None,
+        })
+        .collect();
+
+    if parts.is_empty() {
+        return rel.to_path_buf();
+    }
+
+    if let Some(gp_idx) = parts
+        .iter()
+        .position(|p| p.eq_ignore_ascii_case("google photos"))
+    {
+        let mut out = PathBuf::from("Takeout").join("Google Photos");
+        for part in &parts[gp_idx + 1..] {
+            out.push(part);
+        }
+        return out;
+    }
+
+    if let Some(takeout_idx) = parts.iter().position(|p| p.eq_ignore_ascii_case("takeout")) {
+        let mut out = PathBuf::from("Takeout");
+        for part in &parts[takeout_idx + 1..] {
+            out.push(part);
+        }
+        return out;
+    }
+
+    if let Some(root_name) = root_folder_name {
+        if root_name.eq_ignore_ascii_case("google photos") {
+            let mut out = PathBuf::from("Takeout").join("Google Photos");
+            for part in &parts {
+                out.push(part);
+            }
+            return out;
+        }
+        if root_name.eq_ignore_ascii_case("takeout") {
+            let mut out = PathBuf::from("Takeout");
+            for part in &parts {
+                out.push(part);
+            }
+            return out;
+        }
+    }
+
+    rel.to_path_buf()
+}
+
+pub fn format_source_label(
+    paths: &[String],
+    folder_count: usize,
+    zip_count: usize,
+    tgz_count: usize,
+) -> (String, String) {
+    if paths.len() == 1 {
+        let mode = if folder_count == 1 {
+            "folder"
+        } else if zip_count == 1 {
+            "zip"
+        } else {
+            "tgz"
+        };
+        return (mode.to_string(), paths[0].clone());
+    }
+
+    if folder_count == paths.len() {
+        return (
+            "multi_folder".to_string(),
+            format!("{} folders selected", folder_count),
+        );
+    }
+    if zip_count == paths.len() {
+        return (
+            "multi_zip".to_string(),
+            format!("{} ZIP archives selected", zip_count),
+        );
+    }
+    if tgz_count == paths.len() {
+        return (
+            "multi_tgz".to_string(),
+            format!("{} TGZ archives selected", tgz_count),
+        );
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if folder_count > 0 {
+        parts.push(format!(
+            "{} {}",
+            folder_count,
+            if folder_count == 1 { "folder" } else { "folders" }
+        ));
+    }
+    if zip_count > 0 {
+        parts.push(format!("{} ZIP", zip_count));
+    }
+    if tgz_count > 0 {
+        parts.push(format!("{} TGZ", tgz_count));
+    }
+    (
+        "mixed".to_string(),
+        format!("{} sources ({})", paths.len(), parts.join(", ")),
+    )
+}
+
+/// Collects all entries across one or more folders, `.zip`, and/or `.tgz`/`.tar.gz` archives.
+/// `.tgz` files are streamed once sequentially during collection to capture JSON sidecars,
+/// media audits (when `compute_audits` is true), and full BLAKE3 hashes (when `compute_tgz_hashes` is true).
+pub fn collect_sources(
+    paths: &[String],
+    compute_audits: bool,
+    compute_tgz_hashes: bool,
+) -> Result<CollectedSources, String> {
     if paths.is_empty() {
-        return Err("No source folder or ZIP archive selected.".into());
+        return Err("No source folder or archive selected.".into());
     }
 
     let mut entries: Vec<ArchiveEntry> = Vec::new();
-    let mut contains_zip = false;
+    let mut preloaded_jsons: HashMap<PathBuf, String> = HashMap::new();
+    let mut tgz_audits: HashMap<(PathBuf, usize), TgzMediaAudit> = HashMap::new();
+
+    let mut folder_count = 0usize;
+    let mut zip_count = 0usize;
+    let mut tgz_count = 0usize;
 
     for raw in paths {
         let path = Path::new(raw);
@@ -243,26 +517,27 @@ pub fn collect_sources(paths: &[String]) -> Result<(Vec<ArchiveEntry>, bool), St
         }
 
         if path.is_dir() {
+            folder_count += 1;
+            let root_name = path.file_name().and_then(|n| n.to_str());
             for entry in WalkDir::new(path).into_iter().flatten() {
                 if !entry.file_type().is_file() {
                     continue;
                 }
                 let full_path = entry.path();
-                let rel = full_path
-                    .strip_prefix(path)
-                    .unwrap_or(&full_path)
-                    .to_path_buf();
+                let rel = full_path.strip_prefix(path).unwrap_or(&full_path);
+                let logical_path = normalize_logical_path(rel, root_name);
                 let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 entries.push(ArchiveEntry {
-                    logical_path: rel,
+                    logical_path,
                     size,
                     source: EntrySource::Disk(full_path),
+                    precomputed_hash: None,
                 });
             }
         } else if is_zip_file(path) {
-            contains_zip = true;
-            let file = File::open(path)
-                .map_err(|e| format!("Cannot open ZIP '{}': {}", raw, e))?;
+            zip_count += 1;
+            let file =
+                File::open(path).map_err(|e| format!("Cannot open ZIP '{}': {}", raw, e))?;
             let reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
             let mut archive = ZipArchive::new(reader)
                 .map_err(|e| format!("Invalid or corrupted ZIP '{}': {}", raw, e))?;
@@ -277,34 +552,186 @@ pub fn collect_sources(paths: &[String]) -> Result<(Vec<ArchiveEntry>, bool), St
                 }
                 let safe_rel = match zf.enclosed_name() {
                     Some(p) => p,
-                    None => continue, // Skip unsafe Zip Slip paths
+                    None => continue,
                 };
+                let logical_path = normalize_logical_path(&safe_rel, None);
                 let entry_name = zf.name().to_string();
                 let size = zf.size();
                 entries.push(ArchiveEntry {
-                    logical_path: safe_rel,
+                    logical_path,
                     size,
                     source: EntrySource::Zip {
                         zip_path: path.to_path_buf(),
                         entry_name,
                         entry_index: i,
                     },
+                    precomputed_hash: None,
+                });
+            }
+        } else if is_tgz_file(path) {
+            tgz_count += 1;
+            let file =
+                File::open(path).map_err(|e| format!("Cannot open TGZ '{}': {}", raw, e))?;
+            let reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
+            let gz = GzDecoder::new(reader);
+            let mut archive = TarArchive::new(gz);
+            let tar_entries = archive
+                .entries()
+                .map_err(|e| format!("Invalid or corrupted TGZ '{}': {}", raw, e))?;
+
+            let mut header_buf = Vec::with_capacity(HEADER_AUDIT_BYTES);
+            let mut chunk_buf = [0u8; 131_072];
+
+            for (entry_index, entry_res) in tar_entries.enumerate() {
+                let mut tar_entry = entry_res
+                    .map_err(|e| format!("Corrupted entry in TGZ '{}': {}", raw, e))?;
+                if !tar_entry.header().entry_type().is_file() {
+                    continue;
+                }
+
+                let raw_path = match tar_entry.path() {
+                    Ok(p) => p.into_owned(),
+                    Err(_) => continue,
+                };
+                let Some(safe_rel) = sanitize_tar_path(&raw_path) else {
+                    continue;
+                };
+                let entry_name = raw_path.to_string_lossy().into_owned();
+                let logical_path = normalize_logical_path(&safe_rel, None);
+                let size = tar_entry.size();
+
+                let mut precomputed_hash: Option<[u8; 32]> = None;
+
+                if is_json_path(&logical_path) && size <= MAX_PRELOADED_JSON_BYTES {
+                    let mut text = String::new();
+                    if tar_entry.read_to_string(&mut text).is_ok() {
+                        preloaded_jsons.insert(logical_path.clone(), text);
+                    }
+                } else if is_media_path(&logical_path) && (compute_audits || compute_tgz_hashes) {
+                    if size == 0 {
+                        if compute_audits {
+                            tgz_audits.insert(
+                                (path.to_path_buf(), entry_index),
+                                TgzMediaAudit {
+                                    wrong_extension: None,
+                                    has_exif_date: false,
+                                    unreadable: false,
+                                },
+                            );
+                        }
+                    } else {
+                        header_buf.clear();
+                        let mut hasher = compute_tgz_hashes.then(blake3::Hasher::new);
+                        let mut read_failed = false;
+                        let mut bytes_read = 0u64;
+
+                        loop {
+                            match tar_entry.read(&mut chunk_buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    bytes_read += n as u64;
+                                    if compute_audits && header_buf.len() < HEADER_AUDIT_BYTES {
+                                        let remain = HEADER_AUDIT_BYTES - header_buf.len();
+                                        let take = n.min(remain);
+                                        header_buf.extend_from_slice(&chunk_buf[..take]);
+                                    }
+                                    if let Some(h) = hasher.as_mut() {
+                                        h.update(&chunk_buf[..n]);
+                                    }
+                                }
+                                Err(_) => {
+                                    read_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if !read_failed {
+                            if let Some(h) = hasher {
+                                precomputed_hash = Some(*h.finalize().as_bytes());
+                            }
+                        }
+
+                        if compute_audits {
+                            if read_failed || bytes_read == 0 {
+                                tgz_audits.insert(
+                                    (path.to_path_buf(), entry_index),
+                                    TgzMediaAudit {
+                                        wrong_extension: None,
+                                        has_exif_date: false,
+                                        unreadable: true,
+                                    },
+                                );
+                            } else {
+                                let wrong_extension =
+                                    detect_wrong_extension(&logical_path, &header_buf).map(
+                                        |detected| {
+                                            let declared = logical_path
+                                                .extension()
+                                                .and_then(|e| e.to_str())
+                                                .unwrap_or("?");
+                                            format!(
+                                                "{} :: {} (.{} → .{})",
+                                                path.file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("archive.tgz"),
+                                                entry_name,
+                                                declared,
+                                                detected
+                                            )
+                                        },
+                                    );
+                                let has_exif_date = is_photo_path(&logical_path)
+                                    && dates::has_embedded_exif_date_from_bytes(&header_buf);
+                                tgz_audits.insert(
+                                    (path.to_path_buf(), entry_index),
+                                    TgzMediaAudit {
+                                        wrong_extension,
+                                        has_exif_date,
+                                        unreadable: false,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+
+                entries.push(ArchiveEntry {
+                    logical_path,
+                    size,
+                    source: EntrySource::Tgz {
+                        tgz_path: path.to_path_buf(),
+                        entry_name,
+                        entry_index,
+                    },
+                    precomputed_hash,
                 });
             }
         } else {
             return Err(format!(
-                "Unsupported source '{}'. Select a folder or .zip archive(s).",
+                "Unsupported source '{}'. Select folder(s), .zip, or .tgz/.tar.gz archive(s).",
                 raw
             ));
         }
     }
 
-    Ok((entries, contains_zip))
+    let (source_mode, _) = format_source_label(paths, folder_count, zip_count, tgz_count);
+    let contains_archive = zip_count > 0 || tgz_count > 0;
+
+    Ok(CollectedSources {
+        entries,
+        contains_archive,
+        folder_count,
+        zip_count,
+        tgz_count,
+        source_mode,
+        preloaded_jsons,
+        tgz_audits,
+    })
 }
 
 /// Uses file magic bytes (`infer`) to detect mismatched media extensions
 /// (e.g., PNG saved as `.jpg`, HEIC saved as `.jpg`, MP4 saved as `.mov`).
-/// Returns `Some(correct_extension)` if a real mismatch is detected.
 pub fn detect_wrong_extension(logical_path: &Path, header: &[u8]) -> Option<&'static str> {
     if header.len() < 12 {
         return None;
@@ -315,7 +742,6 @@ pub fn detect_wrong_extension(logical_path: &Path, header: &[u8]) -> Option<&'st
         .and_then(|e| e.to_str())?
         .to_ascii_lowercase();
 
-    // Never touch RAW/DNG files since TIFF headers match DNG
     if matches!(declared.as_str(), "dng" | "raw" | "cr2" | "nef" | "arw") {
         return None;
     }

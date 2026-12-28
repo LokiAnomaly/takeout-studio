@@ -16,12 +16,17 @@ fn default_suspicious_date_rule() -> String {
     "keep_as_is".to_string()
 }
 
+fn default_timezone_mode() -> String {
+    "gps_then_local".to_string()
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanSummary {
     pub source_path: String,
     pub source_paths: Vec<String>,
     pub is_zip_archive: bool,
+    pub source_mode: String,
     pub total_bytes: u64,
     pub photos_found: u64,
     pub videos_found: u64,
@@ -69,6 +74,8 @@ pub struct ReviewDecisions {
     pub skip_corrupted: bool,
     #[serde(default = "default_suspicious_date_rule")]
     pub suspicious_date_rule: String,
+    #[serde(default = "default_timezone_mode")]
+    pub timezone_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,6 +114,7 @@ pub struct ProcessReport {
     pub exported_count: u64,
     pub metadata_written: u64,
     pub skipped_count: u64,
+    pub hardlinks_created: u64,
     pub cancelled: bool,
     pub errors: Vec<ProcessErrorItem>,
 }

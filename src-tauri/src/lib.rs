@@ -5,9 +5,11 @@ mod matcher;
 mod models;
 mod processor;
 mod scanner;
+mod timezone;
 mod updater;
 
-#[cfg(test)] mod tests;
+#[cfg(test)]
+mod tests;
 
 use models::{PreflightInfo, ProcessReport, ReviewDecisions, ScanSummary};
 
@@ -19,7 +21,7 @@ async fn scan_takeout(
     let resolved: Vec<String> = match (paths, path) {
         (Some(list), _) if !list.is_empty() => list,
         (_, Some(single)) if !single.trim().is_empty() => vec![single],
-        _ => return Err("No folder or ZIP archive provided.".into()),
+        _ => return Err("No folder or archive provided.".into()),
     };
 
     tauri::async_runtime::spawn_blocking(move || scanner::scan_sources(&resolved))
@@ -45,7 +47,7 @@ async fn start_export(
     let resolved: Vec<String> = match (source_paths, source_path) {
         (Some(list), _) if !list.is_empty() => list,
         (_, Some(single)) if !single.trim().is_empty() => vec![single],
-        _ => return Err("No source folder or ZIP archive provided.".into()),
+        _ => return Err("No source folder or archive provided.".into()),
     };
 
     tauri::async_runtime::spawn_blocking(move || {

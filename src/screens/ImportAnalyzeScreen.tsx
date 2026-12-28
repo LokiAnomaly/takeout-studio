@@ -2,19 +2,18 @@ import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  FolderSearch,
-  FolderOpen,
+  FolderPlus,
   FileArchive,
+  FolderOpen,
+  X,
+  Search,
   Loader2,
   CheckCircle2,
-  AlertCircle,
+  AlertTriangle,
   ArrowRight,
-  X,
+  Trash2,
 } from "lucide-react";
-import {
-  useWorkspaceStore,
-  ScanSummary,
-} from "../store/useWorkspaceStore";
+import { useWorkspaceStore, ScanSummary } from "../store/useWorkspaceStore";
 
 function formatBytes(bytes: number): string {
   if (bytes === 0) return "0 B";
@@ -23,238 +22,277 @@ function formatBytes(bytes: number): string {
   return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
 }
 
-function baseName(path: string): string {
-  return path.split(/[\\/]/).pop() || path;
+function isArchivePath(p: string): boolean {
+  const lower = p.toLowerCase();
+  return (
+    lower.endsWith(".zip") ||
+    lower.endsWith(".tgz") ||
+    lower.endsWith(".tar.gz")
+  );
+}
+
+function basename(p: string): string {
+  const parts = p.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || p;
 }
 
 export function ImportAnalyzeScreen() {
   const {
     scanSummary,
     setScanSummary,
-    isScanning,
-    setIsScanning,
+    setProcessReport,
+    updateDecisions,
     setActiveNav,
   } = useWorkspaceStore();
 
   const [selectedPaths, setSelectedPaths] = useState<string[]>(
-    scanSummary?.sourcePaths?.length
-      ? scanSummary.sourcePaths
-      : scanSummary?.sourcePath
-      ? [scanSummary.sourcePath]
-      : []
+    scanSummary?.sourcePaths ?? []
   );
+  const [isScanning, setIsScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const isZipSelection =
-    selectedPaths.length > 0 &&
-    selectedPaths.every((p) => p.toLowerCase().endsWith(".zip"));
-
-  async function handlePickFolder() {
+  function addUniquePaths(incoming: string[]) {
     setError(null);
-    const chosen = await open({
-      directory: true,
-      multiple: false,
-      title: "Select extracted Google Photos Takeout folder",
+    setSelectedPaths((prev) => {
+      const existing = new Set(prev.map((p) => p.toLowerCase()));
+      const next = [...prev];
+      for (const item of incoming) {
+        if (!existing.has(item.toLowerCase())) {
+          existing.add(item.toLowerCase());
+          next.push(item);
+        }
+      }
+      return next;
     });
-
-    if (typeof chosen === "string") {
-      setSelectedPaths([chosen]);
-    }
   }
 
-  async function handlePickZips() {
-    setError(null);
+  async function handleAddFolders() {
+    const chosen = await open({
+      directory: true,
+      multiple: true,
+      title: "Select one or more extracted Takeout folders",
+    });
+    if (!chosen) return;
+    addUniquePaths(Array.isArray(chosen) ? chosen : [chosen]);
+  }
+
+  async function handleAddArchives() {
     const chosen = await open({
       directory: false,
       multiple: true,
-      title: "Select one or more Google Takeout .zip archives",
-      filters: [{ name: "ZIP Archives", extensions: ["zip"] }],
+      title: "Select Google Takeout .zip or .tgz/.tar.gz archives",
+      filters: [
+        {
+          name: "Takeout Archives",
+          extensions: ["zip", "tgz", "gz"],
+        },
+      ],
     });
-
-    if (Array.isArray(chosen) && chosen.length > 0) {
-      setSelectedPaths((prev) => {
-        const existingZips = prev.filter((p) =>
-          p.toLowerCase().endsWith(".zip")
-        );
-        const merged = Array.from(new Set([...existingZips, ...chosen]));
-        return merged;
-      });
-    } else if (typeof chosen === "string") {
-      setSelectedPaths((prev) => {
-        const existingZips = prev.filter((p) =>
-          p.toLowerCase().endsWith(".zip")
-        );
-        return Array.from(new Set([...existingZips, chosen]));
-      });
+    if (!chosen) return;
+    const list = Array.isArray(chosen) ? chosen : [chosen];
+    const valid = list.filter(isArchivePath);
+    if (valid.length === 0) {
+      setError("Only .zip, .tgz, and .tar.gz archives are supported.");
+      return;
     }
+    addUniquePaths(valid);
   }
 
-  function removePath(target: string) {
+  function handleRemovePath(target: string) {
     setSelectedPaths((prev) => prev.filter((p) => p !== target));
   }
 
+  function handleClearAll() {
+    setSelectedPaths([]);
+    setError(null);
+  }
+
   async function handleAnalyze() {
-    if (selectedPaths.length === 0) return;
+    if (selectedPaths.length === 0 || isScanning) return;
     setError(null);
     setIsScanning(true);
 
     try {
-      const result = await invoke<ScanSummary>("scan_takeout", {
+      const summary = await invoke<ScanSummary>("scan_takeout", {
         paths: selectedPaths,
       });
-      setScanSummary(result);
+      setScanSummary(summary);
+      setProcessReport(null);
+      updateDecisions({ approved: false });
     } catch (err) {
-      setError(typeof err === "string" ? err : "Failed to scan archive.");
+      setError(typeof err === "string" ? err : "Archive scan failed.");
     } finally {
       setIsScanning(false);
     }
   }
 
-  const displayLabel =
-    selectedPaths.length === 0
-      ? "No folder or ZIP archives selected yet..."
-      : selectedPaths.length === 1
-      ? selectedPaths[0]
-      : `${selectedPaths.length} ZIP archives queued for cross-ZIP matching`;
-
   return (
     <div className="w-full flex-1 flex flex-col justify-between gap-6">
-      <div className="space-y-6">
+      <div className="space-y-5">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">
             Import & Analyze
           </h1>
           <p className="text-sm text-[var(--text-secondary)] mt-1">
-            Select an extracted Takeout folder or pick multiple{" "}
-            <code>takeout-*.zip</code> archives directly—no manual unzipping
-            required. Your sources remain strictly read-only.
+            Add one or more extracted Takeout folders, <code>.zip</code> parts,
+            or <code>.tgz</code> / <code>.tar.gz</code> archives. Sidecars match
+            automatically across parts, and sources stay strictly read-only.
           </p>
         </div>
 
         {/* Source Picker Card */}
         <div className="liquid-glass rounded-2xl p-5 space-y-4">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="flex-1 min-w-[220px] matte-surface rounded-xl px-3.5 py-2.5 text-sm truncate text-[var(--text-secondary)]">
-              {displayLabel}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold">Takeout sources</h2>
+              <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                Combine multiple folders (e.g. <code>Takeout</code>,{" "}
+                <code>Takeout 2</code>) or multi-part archives in one scan.
+              </p>
             </div>
-            <button
-              onClick={handlePickFolder}
-              disabled={isScanning}
-              className="px-3.5 py-2.5 rounded-xl text-sm font-medium matte-surface hover:bg-[var(--surface-glass-hover)] transition-colors flex items-center gap-2 cursor-pointer disabled:opacity-50"
-            >
-              <FolderOpen className="w-4 h-4" />
-              <span>Select folder</span>
-            </button>
-            <button
-              onClick={handlePickZips}
-              disabled={isScanning}
-              className="px-3.5 py-2.5 rounded-xl text-sm font-medium matte-surface hover:bg-[var(--surface-glass-hover)] transition-colors flex items-center gap-2 cursor-pointer disabled:opacity-50"
-            >
-              <FileArchive className="w-4 h-4" />
-              <span>Select ZIPs</span>
-            </button>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={handleAddFolders}
+                disabled={isScanning}
+                className="px-3.5 py-2 rounded-xl text-xs font-medium matte-surface hover:bg-[var(--surface-glass-hover)] flex items-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <FolderPlus className="w-4 h-4" />
+                <span>Add folder(s)</span>
+              </button>
+
+              <button
+                onClick={handleAddArchives}
+                disabled={isScanning}
+                className="px-3.5 py-2 rounded-xl text-xs font-medium matte-surface hover:bg-[var(--surface-glass-hover)] flex items-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <FileArchive className="w-4 h-4" />
+                <span>Add .zip / .tgz</span>
+              </button>
+
+              {selectedPaths.length > 0 && (
+                <button
+                  onClick={handleClearAll}
+                  disabled={isScanning}
+                  className="px-3 py-2 rounded-xl text-xs font-medium text-[var(--text-muted)] hover:text-red-400 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Clear</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          {/* Selected ZIP pills */}
-          {isZipSelection && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs text-[var(--text-muted)]">
-                <span>
-                  Direct multi-ZIP mode — photos in one ZIP automatically match
-                  JSON sidecars in another.
-                </span>
-                <button
-                  onClick={() => setSelectedPaths([])}
-                  disabled={isScanning}
-                  className="hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
-                >
-                  Clear all
-                </button>
+          {selectedPaths.length === 0 ? (
+            <div className="matte-surface rounded-xl p-6 text-center space-y-2 border border-dashed border-[var(--border-hairline)]">
+              <FolderOpen className="w-5 h-5 mx-auto text-[var(--text-muted)]" />
+              <div className="text-xs font-medium text-[var(--text-secondary)]">
+                No folders or archives added yet
               </div>
-              <div className="flex flex-wrap gap-2 max-h-28 overflow-y-auto">
-                {selectedPaths.map((zipPath) => (
-                  <span
-                    key={zipPath}
-                    title={zipPath}
-                    className="matte-surface inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono text-[var(--text-secondary)]"
+              <div className="text-xs text-[var(--text-muted)]">
+                Use the buttons above to add extracted Takeout folders or
+                multi-part <code>.zip</code> / <code>.tgz</code> files.
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+              {selectedPaths.map((p) => {
+                const archive = isArchivePath(p);
+                return (
+                  <div
+                    key={p}
+                    className="matte-surface rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3"
                   >
-                    <FileArchive className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
-                    <span className="max-w-[220px] truncate">
-                      {baseName(zipPath)}
-                    </span>
-                    {!isScanning && (
-                      <button
-                        onClick={() => removePath(zipPath)}
-                        aria-label={`Remove ${baseName(zipPath)}`}
-                        className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    )}
-                  </span>
-                ))}
-              </div>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {archive ? (
+                        <FileArchive className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
+                      ) : (
+                        <FolderOpen className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold truncate">
+                          {basename(p)}
+                        </div>
+                        <div
+                          className="text-[11px] font-mono text-[var(--text-muted)] truncate"
+                          title={p}
+                        >
+                          {p}
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      onClick={() => handleRemovePath(p)}
+                      disabled={isScanning}
+                      className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-glass-hover)] cursor-pointer disabled:opacity-40 shrink-0"
+                      title="Remove source"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-4">
+          {error && (
+            <div className="text-xs text-red-400 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-4 pt-1">
             <span className="text-xs text-[var(--text-muted)]">
-              {isZipSelection
-                ? "Click Select ZIPs again to add more parts before scanning."
-                : "Point to an extracted Takeout folder, or drop straight into your takeout-*.zip files."}
+              {selectedPaths.length > 0
+                ? `${selectedPaths.length} source${
+                    selectedPaths.length === 1 ? "" : "s"
+                  } queued for read-only analysis`
+                : "Your original files are never modified."}
             </span>
 
             <button
               onClick={handleAnalyze}
               disabled={selectedPaths.length === 0 || isScanning}
-              className="px-4 py-2 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90 transition-opacity flex items-center gap-2 cursor-pointer disabled:opacity-40 shrink-0"
+              className="px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90 flex items-center gap-2 cursor-pointer disabled:opacity-40 shrink-0"
             >
               {isScanning ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  Scanning...
+                  <span>Analyzing...</span>
                 </>
               ) : (
                 <>
-                  <FolderSearch className="w-4 h-4" />
-                  Analyze archive
+                  <Search className="w-4 h-4" />
+                  <span>Analyze archive</span>
                 </>
               )}
             </button>
           </div>
-
-          {error && (
-            <div className="flex items-center gap-2 text-xs text-red-400 pt-1">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{error}</span>
-            </div>
-          )}
         </div>
 
-        {/* Real Scan Results */}
-        {scanSummary && (
-          <div className="space-y-4">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2 text-sm font-medium">
+        {/* Scan Result Preview */}
+        {scanSummary && !isScanning && (
+          <div className="liquid-glass rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2 text-sm font-semibold">
                 <CheckCircle2 className="w-4 h-4 text-[var(--accent)]" />
                 <span>Analysis complete</span>
               </div>
-              {scanSummary.isZipArchive && (
-                <span className="matte-surface px-2.5 py-1 rounded-full text-xs text-[var(--text-secondary)]">
-                  Multi-ZIP virtual index ({scanSummary.sourcePaths.length}{" "}
-                  {scanSummary.sourcePaths.length === 1 ? "file" : "files"})
-                </span>
-              )}
+              <span className="text-xs font-mono text-[var(--text-muted)] truncate max-w-md">
+                {scanSummary.sourcePath}
+              </span>
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
               {[
                 {
-                  label: "Photos found",
+                  label: "Photos",
                   value: scanSummary.photosFound.toLocaleString(),
                 },
                 {
-                  label: "Videos found",
+                  label: "Videos",
                   value: scanSummary.videosFound.toLocaleString(),
                 },
                 {
@@ -266,60 +304,37 @@ export function ImportAnalyzeScreen() {
                   value: scanSummary.jsonSidecars.toLocaleString(),
                 },
                 {
-                  label: "Albums detected",
+                  label: "Albums",
                   value: scanSummary.albumsFound.toLocaleString(),
                 },
                 {
-                  label: "Ignored / non-media",
+                  label: "Ignored",
                   value: scanSummary.ignoredFiles.toLocaleString(),
                 },
               ].map((stat) => (
-                <div key={stat.label} className="matte-surface rounded-xl p-4">
-                  <div className="text-xs text-[var(--text-muted)]">
+                <div
+                  key={stat.label}
+                  className="matte-surface rounded-xl px-3.5 py-2.5"
+                >
+                  <div className="text-[11px] text-[var(--text-muted)]">
                     {stat.label}
                   </div>
-                  <div className="text-lg font-semibold mt-1">{stat.value}</div>
+                  <div className="text-sm font-semibold tabular-nums mt-0.5">
+                    {stat.value}
+                  </div>
                 </div>
               ))}
             </div>
-
-            {(scanSummary.wrongExtensionsFound > 0 ||
-              scanSummary.corruptedFilesFound > 0 ||
-              scanSummary.suspiciousDatesFound > 0) && (
-              <div className="matte-surface rounded-xl px-4 py-3 text-xs text-[var(--text-secondary)] flex flex-wrap items-center gap-x-5 gap-y-1">
-                <span className="font-semibold text-[var(--text-primary)]">
-                  Health audit findings:
-                </span>
-                {scanSummary.wrongExtensionsFound > 0 && (
-                  <span>
-                    {scanSummary.wrongExtensionsFound.toLocaleString()} wrong
-                    extensions
-                  </span>
-                )}
-                {scanSummary.corruptedFilesFound > 0 && (
-                  <span>
-                    {scanSummary.corruptedFilesFound.toLocaleString()} corrupted
-                    / 0-byte files
-                  </span>
-                )}
-                {scanSummary.suspiciousDatesFound > 0 && (
-                  <span>
-                    {scanSummary.suspiciousDatesFound.toLocaleString()}{" "}
-                    suspicious timestamps
-                  </span>
-                )}
-              </div>
-            )}
           </div>
         )}
       </div>
 
-      {/* Unified Next-Step Footer */}
+      {/* Footer */}
       <div className="flex items-center justify-between gap-4 pt-4 border-t border-[var(--border-hairline)]">
         <span className="text-xs text-[var(--text-muted)]">
           {scanSummary
-            ? "Archive scanned. Continue to Overview to inspect findings before setting rules."
-            : "Select and analyze a Takeout folder or ZIP archives to continue."}
+            ? "Scan complete. Review your summary in Overview or jump straight to Review."
+            : "Add your Google Takeout sources and click Analyze archive to begin."}
         </span>
         <button
           onClick={() => setActiveNav("overview")}

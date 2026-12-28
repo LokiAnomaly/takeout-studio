@@ -166,6 +166,7 @@ export function ProcessExportScreen() {
           fixWrongExtensions: decisions.fixWrongExtensions,
           skipCorrupted: decisions.skipCorrupted,
           suspiciousDateRule: decisions.suspiciousDateRule,
+          timezoneMode: decisions.timezoneMode,
         },
       });
       setProcessReport(report);
@@ -238,7 +239,6 @@ export function ProcessExportScreen() {
             </button>
           </div>
 
-          {/* Pre-flight Disk Space & ExifTool Check */}
           {preflight && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
               <div className="matte-surface rounded-xl p-3.5 flex items-center justify-between text-xs">
@@ -343,13 +343,18 @@ export function ProcessExportScreen() {
               <div className="text-xs font-medium text-[var(--text-muted)] mb-2">
                 Album handling
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                 {(
                   [
                     {
                       id: "keep_separate",
                       title: "Keep albums separate",
                       desc: "Store album items in Albums/<Name> (or original folder).",
+                    },
+                    {
+                      id: "hardlink",
+                      title: "Link albums (0 extra space)",
+                      desc: "Export once to timeline & NTFS-hardlink into Albums/<Name>.",
                     },
                     {
                       id: "merge",
@@ -387,10 +392,9 @@ export function ProcessExportScreen() {
           </div>
         </div>
 
-        {/* Live Progress (ONLY shown while actively processing) */}
+        {/* Live Progress */}
         {isProcessing && progress && (
           <div className="liquid-glass rounded-2xl p-5 space-y-4">
-            {/* Row 1: Stage + single hero percentage */}
             <div className="flex items-center justify-between gap-4">
               <div className="flex items-center gap-2 text-sm font-semibold">
                 <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)] shrink-0" />
@@ -403,7 +407,6 @@ export function ProcessExportScreen() {
               </span>
             </div>
 
-            {/* Row 2: Progress bar */}
             <div className="w-full h-2.5 rounded-full bg-[var(--border-hairline)] overflow-hidden">
               <div
                 className="h-full bg-[var(--accent)] transition-all duration-200"
@@ -411,10 +414,11 @@ export function ProcessExportScreen() {
               />
             </div>
 
-            {/* Row 3: Balanced 4-column telemetry grid */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
               <div className="matte-surface rounded-xl px-3.5 py-2.5">
-                <div className="text-[11px] text-[var(--text-muted)]">Files</div>
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  Files
+                </div>
                 <div className="text-xs font-semibold tabular-nums mt-0.5">
                   {progress.current.toLocaleString()}{" "}
                   <span className="text-[var(--text-muted)] font-normal">
@@ -471,7 +475,6 @@ export function ProcessExportScreen() {
               </div>
             </div>
 
-            {/* Row 4: Full-width current file */}
             <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] pt-0.5">
               <span className="shrink-0">Current:</span>
               <span
@@ -484,7 +487,7 @@ export function ProcessExportScreen() {
           </div>
         )}
 
-        {/* Stage 5: Verify & Export Summary */}
+        {/* Export Summary */}
         {processReport && !isProcessing && (
           <div className="liquid-glass rounded-2xl p-5 space-y-4">
             <div className="flex items-center gap-2 text-sm font-semibold">
@@ -501,12 +504,16 @@ export function ProcessExportScreen() {
               )}
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
               {[
                 { label: "Files exported", value: processReport.exportedCount },
                 {
                   label: "Metadata embedded",
                   value: processReport.metadataWritten,
+                },
+                {
+                  label: "Album hardlinks",
+                  value: processReport.hardlinksCreated ?? 0,
                 },
                 { label: "Skipped", value: processReport.skippedCount },
                 { label: "Errors", value: processReport.errors.length },
@@ -515,7 +522,7 @@ export function ProcessExportScreen() {
                   <div className="text-xs text-[var(--text-muted)]">
                     {s.label}
                   </div>
-                  <div className="text-lg font-semibold mt-1">
+                  <div className="text-lg font-semibold tabular-nums mt-1">
                     {s.value.toLocaleString()}
                   </div>
                 </div>
@@ -525,7 +532,7 @@ export function ProcessExportScreen() {
         )}
       </div>
 
-      {/* Unified Next-Step Footer */}
+      {/* Footer */}
       <div className="flex items-center justify-between gap-4 pt-4 border-t border-[var(--border-hairline)]">
         <span className="text-xs text-[var(--text-muted)]">{footerHint}</span>
 

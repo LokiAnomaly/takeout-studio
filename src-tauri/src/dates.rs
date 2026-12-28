@@ -1,5 +1,5 @@
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
-use exif::{In, Rational, Reader, Tag, Value};
+use exif::{Context, In, Rational, Reader, Tag, Value};
 use regex::Regex;
 use serde::Deserialize;
 use std::fs::File;
@@ -7,9 +7,12 @@ use std::io::{BufReader, Cursor};
 use std::path::Path;
 use std::sync::OnceLock;
 
+const TAG_OFFSET_TIME_ORIGINAL: Tag = Tag(Context::Exif, 0x9011);
+
 #[derive(Debug, Clone)]
 pub struct EmbeddedExifSummary {
     pub datetime: Option<NaiveDateTime>,
+    pub offset: Option<String>,
     pub gps: Option<(f64, f64)>,
 }
 
@@ -45,8 +48,7 @@ fn dms_to_decimal(rationals: &[Rational]) -> Option<f64> {
     Some(deg + min / 60.0 + sec / 3600.0)
 }
 
-/// Reads embedded EXIF capture timestamp and GPS coordinates from an in-memory image header.
-/// Pure Rust (no ExifTool process required).
+/// Reads embedded EXIF capture timestamp, `OffsetTimeOriginal`, and GPS from memory.
 pub fn read_embedded_exif_from_bytes(bytes: &[u8]) -> Option<EmbeddedExifSummary> {
     if bytes.is_empty() {
         return None;
@@ -64,6 +66,17 @@ pub fn read_embedded_exif_from_bytes(bytes: &[u8]) -> Option<EmbeddedExifSummary
             }
         }
     }
+
+    let offset = exif_data
+        .get_field(TAG_OFFSET_TIME_ORIGINAL, In::PRIMARY)
+        .map(|f| {
+            f.display_value()
+                .to_string()
+                .trim()
+                .trim_matches('"')
+                .to_string()
+        })
+        .filter(|s| s.len() == 6 && (s.starts_with('+') || s.starts_with('-')));
 
     let gps = (|| -> Option<(f64, f64)> {
         let lat_field = exif_data.get_field(Tag::GPSLatitude, In::PRIMARY)?;
@@ -97,17 +110,22 @@ pub fn read_embedded_exif_from_bytes(bytes: &[u8]) -> Option<EmbeddedExifSummary
         Some((lat, lon))
     })();
 
-    Some(EmbeddedExifSummary { datetime, gps })
+    Some(EmbeddedExifSummary {
+        datetime,
+        offset,
+        gps,
+    })
 }
 
-/// Returns true if the image header's embedded EXIF already matches every requested
-/// timestamp and GPS coordinate (allowing us to skip ExifTool and only update OS file times).
+/// Returns true if embedded EXIF already matches local capture date, timezone offset
+/// (when requested), and GPS coordinates — allowing Smart EXIF Skip.
 pub fn embedded_exif_matches(
     header: &[u8],
-    target_ts: Option<NaiveDateTime>,
+    target_local_ts: Option<NaiveDateTime>,
+    target_offset: Option<&str>,
     target_gps: Option<(f64, f64)>,
 ) -> bool {
-    if target_ts.is_none() && target_gps.is_none() {
+    if target_local_ts.is_none() && target_gps.is_none() {
         return false;
     }
 
@@ -115,9 +133,16 @@ pub fn embedded_exif_matches(
         return false;
     };
 
-    if let Some(ts) = target_ts {
+    if let Some(ts) = target_local_ts {
         match emb.datetime {
             Some(emb_dt) if (emb_dt - ts).num_seconds().abs() <= 1 => {}
+            _ => return false,
+        }
+    }
+
+    if let Some(off) = target_offset {
+        match emb.offset.as_deref() {
+            Some(emb_off) if emb_off == off => {}
             _ => return false,
         }
     }
@@ -133,15 +158,12 @@ pub fn embedded_exif_matches(
     true
 }
 
-/// Checks if an in-memory image header already contains a valid embedded EXIF capture date.
-/// Works identically for both disk files and ZIP entries without spawning ExifTool.
 pub fn has_embedded_exif_date_from_bytes(bytes: &[u8]) -> bool {
     read_embedded_exif_from_bytes(bytes)
         .and_then(|s| s.datetime)
         .is_some()
 }
 
-/// Checks if an image file on disk already contains a valid embedded EXIF capture date.
 #[allow(dead_code)]
 pub fn has_embedded_exif_date(path: &Path) -> bool {
     let file = match File::open(path) {
@@ -179,9 +201,9 @@ struct QuickSidecar {
     creation_time: Option<QuickSidecarTs>,
 }
 
-/// Quickly extracts the primary Unix timestamp from a Google Takeout JSON sidecar string.
 pub fn extract_sidecar_timestamp(json_str: &str) -> Option<i64> {
-    let parsed: QuickSidecar = serde_json::from_str(json_str).ok()?;
+    let clean = json_str.trim_start_matches('\u{feff}');
+    let parsed: QuickSidecar = serde_json::from_str(clean).ok()?;
     let raw = parsed
         .photo_taken_time
         .and_then(|t| t.timestamp)
@@ -189,7 +211,6 @@ pub fn extract_sidecar_timestamp(json_str: &str) -> Option<i64> {
     raw.trim().parse::<i64>().ok()
 }
 
-/// Flags Unix epoch (1970), pre-1975 camera reset dates, or future timestamps (> current year + 1).
 pub fn check_suspicious_unix_timestamp(secs: i64) -> Option<String> {
     if secs <= 86_400 {
         return Some("Unix epoch (1970) or zero timestamp".into());
@@ -242,7 +263,6 @@ fn build_dt(y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32) -> Option<NaiveDa
     NaiveDate::from_ymd_opt(y, m, d)?.and_hms_opt(hh, mm, ss)
 }
 
-/// Attempts to parse a capture timestamp from common camera, phone, screenshot, and WhatsApp filenames.
 pub fn parse_date_from_filename(path: &Path) -> Option<NaiveDateTime> {
     let stem = path.file_stem()?.to_str()?;
     let p = patterns();
@@ -294,8 +314,6 @@ pub fn parse_date_from_filename(path: &Path) -> Option<NaiveDateTime> {
     None
 }
 
-/// Attempts to infer a fallback year from an ancestor folder (e.g., `Photos from 2022`).
-/// Defaults to Jan 1 12:00:00 of that year.
 pub fn parse_year_from_folder(path: &Path) -> Option<NaiveDateTime> {
     let p = patterns();
     for ancestor in path.ancestors().skip(1) {
