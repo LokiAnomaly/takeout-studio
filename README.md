@@ -1,11 +1,11 @@
 <div align="center">
   <img src="src-tauri/icons/128x128.png" alt="Takeout Studio icon" width="88" height="88" />
   <h1>Takeout Studio</h1>
-  <p><strong>A local-first Windows desktop utility for restoring, auditing, deduplicating, and exporting Google Photos Takeout archives—straight from multiple folders, <code>.zip</code>, or <code>.tgz</code> / <code>.tar.gz</code> archives.</strong></p>
+  <p><strong>A local-first desktop utility for Windows, macOS, and Linux that restores, audits, deduplicates, and exports Google Photos Takeout archives—straight from multiple folders, <code>.zip</code>, or <code>.tgz</code> / <code>.tar.gz</code> archives.</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-0.4.0-111111?style=flat-square" alt="Version 0.4.0" />
-    <img src="https://img.shields.io/badge/platform-Windows%20x64-111111?style=flat-square" alt="Windows x64" />
+    <img src="https://img.shields.io/badge/version-0.5.0-111111?style=flat-square" alt="Version 0.5.0" />
+    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-111111?style=flat-square" alt="Windows | macOS | Linux" />
     <img src="https://img.shields.io/badge/built%20with-Tauri%20v2%20%2B%20Rust-111111?style=flat-square" alt="Tauri v2 + Rust" />
     <img src="https://img.shields.io/badge/processing-100%25%20Offline-111111?style=flat-square" alt="100% Offline" />
     <img src="https://img.shields.io/badge/License-MIT-111111?style=flat-square" alt="MIT License" />
@@ -15,13 +15,13 @@
   </p>
 
   <p>
-    <a href="https://github.com/nuweshhh/takeout-studio/releases/latest"><strong>Download Latest Release (Windows x64)</strong></a>
+    <a href="https://github.com/nuweshhh/takeout-studio/releases/latest"><strong>Download Latest Release (Windows · macOS · Linux)</strong></a>
   </p>
 </div>
 
 ---
 
-Takeout Studio indexes one or more extracted Google Photos Takeout folders, `takeout-*.zip` parts, or `.tgz` / `.tar.gz` archives directly without manual extraction, pairs media files with their detached `.json` sidecars across source boundaries, converts UTC timestamps to local capture times offline using GPS-to-IANA timezone lookup, audits file health (wrong extensions, 0-byte/unreadable files, suspicious dates), removes exact byte-level duplicates via `BLAKE3`, and exports a clean library—with optional zero-bloat NTFS album hardlinks—through a disk-aware parallel ExifTool pool.
+Takeout Studio indexes one or more extracted Google Photos Takeout folders, `takeout-*.zip` parts, or `.tgz` / `.tar.gz` archives directly without manual extraction, pairs media files with their detached `.json` sidecars across source boundaries, converts UTC timestamps to local capture times offline using GPS-to-IANA timezone lookup, audits file health (wrong extensions, 0-byte/unreadable files, suspicious dates), removes exact byte-level duplicates via `BLAKE3`, and exports a clean library—with optional zero-bloat album hardlinks and crash-resume checkpoints—through a disk-aware parallel ExifTool pool.
 
 ![Takeout Studio Overview Dashboard](docs/screenshots/overview.png)
 *Overview dashboard summarizing scanned photos, videos, ready-to-process counts, source mode, and all 6 audit categories before export.*
@@ -55,10 +55,11 @@ Most Google Takeout fixers are either terminal scripts that mutate files in plac
 | :--- | :--- | :--- |
 | **Multi-folder, `.zip` & `.tgz` exports** | Photos in one part or folder (`Takeout 1`, `takeout-001.zip`, `takeout-001.tgz`) often have their `.json` sidecar in another, forcing manual merging and extra disk space. | Normalizes logical paths across multiple folders, `.zip`, and `.tgz` / `.tar.gz` archives (`archive.rs`) for cross-source sidecar matching and direct single-pass streaming export. |
 | **UTC vs. local timezone shift** | Google Takeout stores UTC Unix timestamps, while EXIF viewers treat `DateTimeOriginal` as local camera time—shifting capture times by hours. | Runs an embedded offline GPS-to-IANA lookup (`tzf-rs` + `chrono-tz`) with historical DST, writing local time + EXIF 2.31 `OffsetTimeOriginal` for photos and `Keys:CreationDate` for QuickTime videos. |
+| **Interrupted 200 GB–500 GB runs** | A power cut, OS update, or accidental cancel at 70% forces you to restart multi-hour exports from scratch. | Writes an append-only `.takeout-studio-checkpoint.jsonl` log (`checkpoint.rs`) as files complete, verifying files on disk and offering **Resume export** or **Start fresh** automatically. |
 | **Truncated, modern & BOM sidecars** | Google uses `.supplemental-metadata.json` with ~46-char truncation (`.suppl.json`, `.supplemental-met.json`), `(1)` swaps, localized `-edited` suffixes, unpaired Live Photos, and Windows-edited files may include a UTF-8 BOM. | Runs a 5-pass UTF-8-safe fuzzy matcher (`matcher.rs`) with BOM stripping covering truncations, duplicate counter swaps, localized edited copies, and Live Photo siblings. |
 | **Broken file extensions** | Messaging apps and Takeout sometimes save PNG, WebP, or HEIC images as `.jpg` (or MP4 as `.mov`), causing ExifTool to reject metadata writes. | Inspects binary magic bytes (`infer`) during scan and export, automatically renaming exported copies to their true extension before ExifTool runs. |
-| **Null Island GPS & broken video dates** | Blindly copying `0.0, 0.0` JSON coordinates stamps locationless photos in the ocean; standard EXIF tags do not update QuickTime players or Windows Date Created. | Parses JSON natively in Rust (`serde_json`), guards against `0.0, 0.0`, writes UTC QuickTime video atoms + local `Keys:CreationDate` + `Keys:GPSCoordinates`, and stamps Windows file times natively in Rust from the true UTC instant. |
-| **Album duplicates & disk bloat** | Album photos are exported twice (`Photos from YYYY` + album folder), doubling disk usage if kept alongside a timeline, and deleted items remain in `Trash`/`Bin`. | Runs 3-stage parallel `BLAKE3` deduplication (`dedup.rs`), supports **NTFS album hardlinks** (zero extra space on NTFS; copy fallback on FAT32/exFAT), and filters localized `Trash`/`Bin` folders. |
+| **Null Island GPS & broken video dates** | Blindly copying `0.0, 0.0` JSON coordinates stamps locationless photos in the ocean; standard EXIF tags do not update QuickTime players or OS file creation dates. | Parses JSON natively in Rust (`serde_json`), guards against `0.0, 0.0`, writes UTC QuickTime video atoms + local `Keys:CreationDate` + `Keys:GPSCoordinates`, and stamps OS file times natively in Rust from the true UTC instant. |
+| **Album duplicates & disk bloat** | Album photos are exported twice (`Photos from YYYY` + album folder), doubling disk usage if kept alongside a timeline, and deleted items remain in `Trash`/`Bin`. | Runs 3-stage parallel `BLAKE3` deduplication (`dedup.rs`), supports **zero-space album hardlinks** (with automatic copy fallback on FAT32/exFAT), and filters localized `Trash`/`Bin` folders. |
 | **Slow exports & data-loss risk** | Copy-then-rewrite pipelines double disk writes and antivirus scans, while in-place scripts risk corrupting originals or stamping `1970`/`2099` dates. | Uses single-pass `exiftool -o` on folders, Smart EXIF Skip, buffered 256 KB ZIP/`.tgz` streaming, strictly read-only sources, pre-flight disk checks, a mandatory Review gate, and graceful Cancel. |
 
 ---
@@ -70,12 +71,17 @@ Most Google Takeout fixers are either terminal scripts that mutate files in plac
   - Canonical path normalization (`Takeout/Google Photos/...`) pairs media and JSON sidecars seamlessly across mixed source types.
   - Per-thread 256 KB buffered `ZipArchive` caching (`ZipCache`) via direct `by_index` lookup prevents double decompression and file-handle leaks.
   - Single-pass sequential `.tgz` / `.tar.gz` streaming with tar-slip sanitization, inline header/magic-byte auditing, JSON sidecar preloading (2 MB cap per sidecar), and a bounded `Condvar` queue handing extracted media straight to the ExifTool worker pool.
+- **Crash-Resume Checkpoints (`checkpoint.rs`, `processor.rs`)**
+  - Records each completed file atomically to `.takeout-studio-checkpoint.jsonl` inside the destination folder as export progresses.
+  - Resilient to hard power cuts: ignores any partial/truncated trailing JSONL line and verifies every recorded destination file still exists on disk before skipping it.
+  - Hashes your export configuration (`BLAKE3`) so if output layout, album mode, timezone mode, or review rules change between runs, the UI warns you and recommends starting fresh.
+  - Offers **Resume export** or **Start fresh** directly on **Process & Export**, tracks resumed counts in **Reports**, and automatically deletes the checkpoint file on a clean 100% completion.
 - **Offline GPS Timezone Engine (`timezone.rs`)**
   - Uses an embedded `tzf-rs` dataset (`bundled`, protobuf-free) and `chrono-tz` to resolve `(latitude, longitude)` into historical DST-aware IANA timezones completely offline.
   - Configurable modes in **Review**: **GPS → Local fallback** *(default)*, **System local timezone**, or **Keep raw UTC (`+00:00`)**.
   - **Photos:** Writes local wall-clock time to `DateTimeOriginal` / `CreateDate` / `ModifyDate` plus EXIF 2.31 `OffsetTimeOriginal` / `OffsetTimeDigitized` / `OffsetTime`.
   - **QuickTime Videos (`.mp4`, `.mov`, `.m4v`, `.3gp`):** Stores UTC in `QuickTime:CreateDate` / `ModifyDate` / `TrackCreateDate` / `MediaCreateDate` per spec and local time with offset in `Keys:CreationDate`.
-  - **Windows File Times:** Stamped natively from the true UTC instant via `FileTimesExt::set_created` / `FileTimes::set_modified` to avoid double-offset shifts.
+  - **OS File Timestamps:** Stamped natively from the true UTC instant (`FileTimes::set_modified` across all platforms + `FileTimesExt::set_created` on Windows) to avoid double-offset shifts.
 - **Next-Gen Fuzzy Sidecar Matcher & BOM Tolerance (`matcher.rs`, `dates.rs`, `processor.rs`)**
   - Handles `.json`, `.supplemental-metadata.json`, mid-word truncations (`.suppl.json`, `.supplemental-met.json`, etc.), `(N)` duplicate counter swaps, localized `-edited`/`-EFFECTS` inheritance (`-bearbeitet`, `-modifié`, `-editado`, `-edytowano`, etc.), Live Photo `.MP4`/`.MOV` → `.HEIC`/`.JPG` pairing, and localized `Trash`/`Bin` detection.
   - Strips leading UTF-8 BOMs (`\u{feff}`) so JSON sidecars saved or edited by Windows tools parse cleanly.
@@ -88,15 +94,16 @@ Most Google Takeout fixers are either terminal scripts that mutate files in plac
   - **Single-Pass Folder Exports (`exiftool -o <dest>`):** Eliminates redundant copy-then-rewrite passes on disk folders (with automatic `fs::copy` fallback if ExifTool skips an unsupported format or an extension rename is needed).
   - **Smart EXIF Skip:** Skips ExifTool when embedded EXIF date, offset (if requested), and GPS already match Takeout metadata and no description/favorites/people tags need writing—stamping OS file times natively in Rust.
   - **Disk-Aware Worker Scaling:** Uses `sysinfo::DiskKind` to auto-scale `2–8` persistent `exiftool -stay_open True` workers with Largest-First (LPT) scheduling on SSD/NVMe, or throttle to `2` sequential workers on HDDs to prevent seek thrashing.
-  - Native `serde_json` parsing with Null Island (`0.0, 0.0`) GPS guard, directory creation caching, optional Favorites (`XMP:Rating=5`) and People tags (`XMP:Subject`), and silent execution (`CREATE_NO_WINDOW`).
+  - Native `serde_json` parsing with Null Island (`0.0, 0.0`) GPS guard, directory creation caching, optional Favorites (`XMP:Rating=5`) and People tags (`XMP:Subject`), and silent execution (`CREATE_NO_WINDOW` on Windows).
 - **Output Organization, Album Hardlinks & Live Telemetry (`processor.rs`, `ProcessExportScreen.tsx`)**
   - **Folder Layouts:** Preserve Takeout folders, organize chronologically by `YYYY/MM` (+ `Unknown Date/`), or Flat export with collision-safe `_1`, `_2` renaming.
-  - **Album Handling:** *Keep albums separate*, ***Link albums (0 extra space)*** (exports each file once into the timeline, writes EXIF first, then creates NTFS hardlinks in `Albums/<Name>/` with automatic copy fallback on FAT32/exFAT), *Merge into timeline*, or *Skip album folders*.
+  - **Album Handling:** *Keep albums separate*, ***Link albums (0 extra space)*** (exports each file once into the timeline, writes EXIF first, then creates filesystem hardlinks in `Albums/<Name>/` with automatic copy fallback on FAT32/exFAT), *Merge into timeline*, or *Skip album folders*.
   - **Work-Weighted Telemetry:** Combines file size with a 1.5 MB per-file overhead model for steady percentages and realistic ETAs across mixed photo/video archives (with an `Estimating...` warmup), 250 ms throttled emits, and a 4-column `tabular-nums` telemetry card displaying **Files**, **Data**, **Speed (`MB/s` + `files/s`)**, and **Remaining**, plus graceful **Cancel**.
-- **Desktop Experience & In-App Updates (`updater.rs`)**
-  - 5-stage guided workflow with removable source chips, clickable file-list badges, downloadable `takeout-studio-report.json` audit logs (including `hardlinksCreated`), and a **Start new archive** reset action.
-  - Built-in GitHub Releases updater with auto-check toggle, manual check button, and formatted Markdown changelog modal.
-  - Frameless custom Windows titlebar and 4 themes (**Monochrome**, **Warm Stone**, **Soft Clay**, **Ash Sage**) with Light/Dark mode.
+- **Cross-Platform Desktop Experience & In-App Updates (`updater.rs`, `Titlebar.tsx`)**
+  - Native builds for **Windows x64** (frameless Mica titlebar), **macOS Apple Silicon & Intel** (native window chrome), and **Linux x64** (native window chrome).
+  - 5-stage guided workflow with removable source chips, clickable file-list badges, downloadable `takeout-studio-report.json` audit logs (including `hardlinksCreated` and `resumedCount`), and a **Start new archive** reset action.
+  - Platform-aware GitHub Releases updater that selects the matching OS/architecture asset (`.exe`/`.msi`, `aarch64`/`x64` `.dmg`, `.AppImage`/`.deb`), with auto-check toggle and formatted Markdown changelog modal.
+  - 4 themes (**Monochrome**, **Warm Stone**, **Soft Clay**, **Ash Sage**) with Light/Dark mode.
 
 ---
 
@@ -109,8 +116,8 @@ flowchart LR
     A["1. Import<br/>Select folder(s), .zip,<br/>or .tgz / .tar.gz"] --> B["2. Analyze<br/>Cross-source index, fuzzy match,<br/>magic-byte & BLAKE3 audit"]
     B --> C["Overview<br/>Inspect totals, source mode<br/>& 6 audit categories"]
     C --> D["3. Review<br/>Timezone mode, file lists<br/>& approval gate"]
-    D --> E["4. Process & Export<br/>Disk-aware ExifTool pool,<br/>hardlinks & live telemetry"]
-    E --> F["5. Verify & Reports<br/>Counts, hardlinks, error log<br/>& open output folder"]
+    D --> E["4. Process & Export<br/>Disk-aware ExifTool pool,<br/>checkpoints, hardlinks & ETA"]
+    E --> F["5. Verify & Reports<br/>Counts, hardlinks, resumed,<br/>error log & open folder"]
 ```
 
 | 1. Import | 2. Analyze |
@@ -121,40 +128,40 @@ flowchart LR
 | 3. Review | 4. Process & Export |
 | :---: | :---: |
 | ![Review](docs/screenshots/review.png) | ![Export](docs/screenshots/export.png) |
-| *Configure timezone conversion, flagged files & audit rules* | *Output layout, album hardlinks, live telemetry & Cancel* |
+| *Configure timezone conversion, flagged files & audit rules* | *Output layout, checkpoints, album hardlinks, live telemetry & Cancel* |
 
 ![Reports](docs/screenshots/reports.png)
-*5. Verify results, album hardlink counts, and per-file errors, save `takeout-studio-report.json`, open Explorer, or start a new archive.*
+*5. Verify results, album hardlink/resumed counts, and per-file errors, save `takeout-studio-report.json`, open the output folder, or start a new archive.*
 
 ---
 
 ## Installation
 
-### Supported Operating Systems
+Download the latest installer for your platform from [GitHub Releases](https://github.com/nuweshhh/takeout-studio/releases/latest):
 
-- **Windows 10 / Windows 11 (64-bit / x64)** — Primary target platform.
-- *macOS and Linux are not currently supported* (the backend uses Windows `explorer` commands, `FileTimesExt`, and `CREATE_NO_WINDOW` process flags).
+### Windows (Windows 10 / 11 x64)
+- **NSIS Installer (Recommended):** `Takeout Studio_0.5.0_x64-setup.exe`
+- **MSI Package:** `Takeout Studio_0.5.0_x64_en-US.msi`
+- **ExifTool:** Bundled automatically inside the installer—no separate setup required.
+- *SmartScreen Note:* Because installers are not yet EV code-signed, Windows Defender SmartScreen may prompt on first run. Click **More info → Run anyway**.
 
-### Installing from GitHub Releases
+### macOS (Apple Silicon & Intel)
+- **Apple Silicon (M1/M2/M3/M4):** `Takeout Studio_0.5.0_aarch64.dmg`
+- **Intel:** `Takeout Studio_0.5.0_x64.dmg`
+- **ExifTool:** Install once via Homebrew (`brew install exiftool`). Takeout Studio automatically checks `/opt/homebrew/bin/exiftool`, `/usr/local/bin/exiftool`, `/opt/local/bin/exiftool`, and `PATH`.
+- *Gatekeeper Note:* Because macOS builds are currently unsigned, right-click the app → **Open** (or remove quarantine via `xattr -cr "/Applications/Takeout Studio.app"`).
 
-Download the latest Windows installer from [GitHub Releases](https://github.com/nuweshhh/takeout-studio/releases/latest):
-
-- **NSIS Installer (Recommended):** `Takeout Studio_0.4.0_x64-setup.exe`
-- **MSI Package:** `Takeout Studio_0.4.0_x64_en-US.msi`
-
-> **Note:** On first run, Windows Defender SmartScreen may display a warning because the installer is not yet code-signed. Click **More info → Run anyway** to proceed.
-
-### ExifTool Dependency
-
-Release installers bundle ExifTool automatically. At runtime, Takeout Studio resolves ExifTool in this order:
-
-1. `<install-dir>/resources/exiftool.exe` (bundled in release builds)
-2. `<install-dir>/exiftool.exe`
-3. `exiftool` on your system `PATH`
+### Linux (x64)
+- **AppImage:** `Takeout Studio_0.5.0_amd64.AppImage` *(make executable with `chmod +x`)*
+- **Debian / Ubuntu:** `Takeout Studio_0.5.0_amd64.deb`
+- **ExifTool:** Install via your distribution's package manager (e.g., `sudo apt install libimage-exiftool-perl` on Debian/Ubuntu or `sudo dnf install perl-Image-ExifTool` on Fedora).
 
 ### Uninstallation
+- **Windows:** **Settings → Apps → Installed apps → Takeout Studio**.
+- **macOS:** Drag **Takeout Studio.app** from Applications to Trash.
+- **Linux:** Delete the `.AppImage` or run `sudo apt remove takeout-studio`.
 
-Uninstall **Takeout Studio** via **Windows Settings → Apps → Installed apps**. Uninstalling never touches your source Takeout archives or exported photo libraries.
+Uninstalling never touches your source Takeout archives or exported photo libraries.
 
 ---
 
@@ -164,8 +171,8 @@ Uninstall **Takeout Studio** via **Windows Settings → Apps → Installed apps*
 2. Click **Add folder(s)** to pick one or more extracted Takeout folders (e.g. `Takeout`, `Takeout 2`) and/or **Add .zip / .tgz** to select multi-part `.zip` or `.tgz` / `.tar.gz` archives, then click **Analyze archive**.
 3. Click **Continue to Overview** to inspect totals, detected source mode, and all 6 audit categories.
 4. Click **Continue to Review**, select your **Timestamp timezone conversion** mode (`GPS → Local fallback`, `System local`, or `UTC`), inspect any flagged file lists, configure resolution and file-health rules, and click **Approve decisions & continue**.
-5. On **Process & Export**, choose a separate destination folder, pick your **Folder structure** (`Preserve`, `YYYY/MM`, or `Flat`) and **Album handling** (including **Link albums (0 extra space)**), verify pre-flight checks, and click **Start processing**.
-6. Click **Continue to Reports** to review totals and album hardlink counts, download `takeout-studio-report.json`, open the destination in Explorer, or click **Start new archive** to process another export.
+5. On **Process & Export**, choose a separate destination folder, pick your **Folder structure** (`Preserve`, `YYYY/MM`, or `Flat`) and **Album handling** (including **Link albums (0 extra space)**), verify pre-flight checks (or choose **Resume export** if an interrupted checkpoint is detected), and click **Start processing**.
+6. Click **Continue to Reports** to review totals, album hardlink/resumed counts, download `takeout-studio-report.json`, open the destination folder, or click **Start new archive** to process another export.
 
 ---
 
@@ -173,19 +180,19 @@ Uninstall **Takeout Studio** via **Windows Settings → Apps → Installed apps*
 
 | Layer | Technology | Role |
 | :--- | :--- | :--- |
-| **Desktop Framework** | [Tauri v2](https://v2.tauri.app/) | Native Windows shell, IPC bridge, dialog plugin, and NSIS/MSI bundling |
+| **Desktop Framework** | [Tauri v2](https://v2.tauri.app/) | Cross-platform desktop shell, IPC bridge, dialog plugin, and NSIS/MSI/DMG/AppImage/DEB bundling |
 | **Frontend** | React, TypeScript, Vite | Component UI, strict typing, and fast dev/production bundling |
 | **Styling & Icons** | Tailwind CSS v4, `lucide-react` | Liquid Glass surface tokens, 4 themes, light/dark modes, and iconography |
 | **State Management** | Zustand (`useWorkspaceStore`) | Tracks navigation, scan summaries, review/timezone rules, output modes, reports, and updater state |
-| **Backend** | Rust (`src-tauri`) | Virtual multi-source indexing, parallel scanning, hashing, timezone conversion, and worker pool orchestration |
-| **Core Crates** | `tzf-rs`, `chrono-tz`, `flate2`, `tar`, `zip`, `infer`, `jwalk`, `blake3`, `rayon`, `kamadak-exif`, `chrono`, `regex`, `sysinfo`, `reqwest`, `semver` | Offline GPS-to-IANA lookup, `.tgz`/`.tar.gz` & `.zip` streaming, magic-byte detection, parallel I/O, cryptographic dedup, EXIF header/offset checks, date parsing, disk-kind/space checks, and GitHub update checks |
+| **Backend** | Rust (`src-tauri`) | Virtual multi-source indexing, parallel scanning, hashing, timezone conversion, checkpointing, and worker pool orchestration |
+| **Core Crates** | `tzf-rs`, `chrono-tz`, `flate2`, `tar`, `zip`, `infer`, `jwalk`, `blake3`, `rayon`, `kamadak-exif`, `chrono`, `regex`, `sysinfo`, `reqwest`, `semver` | Offline GPS-to-IANA lookup, `.tgz`/`.tar.gz` & `.zip` streaming, magic-byte detection, parallel I/O, cryptographic dedup & config hashing, EXIF header/offset checks, date parsing, disk-kind/space checks, and GitHub update checks |
 | **Metadata Engine** | [ExifTool](https://exiftool.org/) | Disk-aware parallel persistent `-stay_open` workers for writing EXIF, QuickTime, GPS, offset, and XMP tags |
 
 ---
 
 ## Architecture
 
-Takeout Studio cleanly separates presentation (React/TypeScript in the WebView) from archive I/O, timezone math, and metadata execution (Rust backend).
+Takeout Studio cleanly separates presentation (React/TypeScript in the WebView) from archive I/O, timezone math, checkpointing, and metadata execution (Rust backend).
 
 ```mermaid
 flowchart TB
@@ -207,8 +214,9 @@ flowchart TB
         Dates["dates.rs<br/>kamadak-exif (+ OffsetTimeOriginal) · regex · BOM strip"]
         Timezone["timezone.rs<br/>Offline GPS → IANA + DST (tzf-rs + chrono-tz)"]
         Dedup["dedup.rs<br/>3-stage BLAKE3 dedup & canonical album groups"]
+        Checkpoint["checkpoint.rs<br/>Append-only JSONL crash recovery & BLAKE3 config hash"]
         Processor["processor.rs<br/>sysinfo disk scaling · exiftool -o · Smart EXIF Skip<br/>TGZ Condvar queue · album hardlinks · cancel"]
-        Updater["updater.rs<br/>GitHub Releases semver check & installer launch"]
+        Updater["updater.rs<br/>Cross-platform GitHub Releases semver updater"]
     end
 
     Exif["Parallel ExifTool Pool (2–8 SSD / 2 HDD)<br/>exiftool -stay_open True -charset utf8 -@ -"]
@@ -226,6 +234,7 @@ flowchart TB
     Processor --> Dates
     Processor --> Timezone
     Processor --> Dedup
+    Processor --> Checkpoint
     Processor -->|stdin| Exif
     Exif -->|stdout| Processor
     Processor -->|emit| Events
@@ -234,14 +243,14 @@ flowchart TB
 
 ### Key Architectural Boundaries
 
-- **Frontend responsibilities:** Workflow navigation, multi-source picking, theme/mode switching, displaying scan metrics and flagged file lists, capturing timezone/review/album rules, rendering work-weighted live telemetry, and presenting the changelog modal. The frontend never accesses the filesystem directly.
-- **Backend responsibilities:** Canonical path normalization across folders, `.zip`, and `.tgz` archives, single-pass `.tgz` streaming via bounded `Condvar` handoff, cross-source sidecar matching with BOM stripping, offline GPS-to-IANA timezone resolution, 3-stage `BLAKE3` deduplication and duplicate-group election, Smart EXIF Skip, native Windows file timestamps, post-write album hardlinking, disk-aware ExifTool pool orchestration with graceful cancellation, and GitHub Release update checks.
+- **Frontend responsibilities:** Workflow navigation, multi-source picking, theme/mode switching, displaying scan metrics and flagged file lists, capturing timezone/review/album/resume rules, rendering work-weighted live telemetry, and presenting the changelog modal. The frontend never accesses the filesystem directly.
+- **Backend responsibilities:** Canonical path normalization across folders, `.zip`, and `.tgz` archives, single-pass `.tgz` streaming via bounded `Condvar` handoff, cross-source sidecar matching with BOM stripping, offline GPS-to-IANA timezone resolution, 3-stage `BLAKE3` deduplication and duplicate-group election, Smart EXIF Skip, native OS file timestamps, append-only JSONL crash-resume checkpoints, post-write album hardlinking, disk-aware ExifTool pool orchestration with graceful cancellation, and cross-platform GitHub Release update checks.
 - **IPC contracts:**
   - `scan_takeout({ path?, paths? })` → Returns `ScanSummary` (counts, sizes, `sourceMode`, and all flagged file lists).
-  - `check_preflight({ outputPath })` → Returns `PreflightInfo` (`availableBytes`, `exiftoolAvailable`).
-  - `start_export({ sourcePath?, sourcePaths?, outputPath, decisions })` → Streams throttled `process-progress` events (`bytesProcessed`, `totalBytes`, `percent`, `filesPerSec`, `mbPerSec`, `etaSeconds`) and returns `ProcessReport` (including `hardlinksCreated`).
-  - `cancel_export()` → Signals `AtomicBool` cancellation so reader threads and ExifTool workers shut down cleanly.
-  - `check_for_update()` / `install_update({ downloadUrl })` → Queries GitHub Releases API, compares `semver`, downloads the Windows installer to `%TEMP%`, launches it, and exits cleanly.
+  - `check_preflight({ outputPath, decisions? })` → Returns `PreflightInfo` (`availableBytes`, `exiftoolAvailable`, and optional `checkpoint` status with `completedCount` and `configMatches`).
+  - `start_export({ sourcePath?, sourcePaths?, outputPath, decisions, resume? })` → Streams throttled `process-progress` events (`bytesProcessed`, `totalBytes`, `percent`, `filesPerSec`, `mbPerSec`, `etaSeconds`) and returns `ProcessReport` (including `hardlinksCreated` and `resumedCount`).
+  - `cancel_export()` → Signals `AtomicBool` cancellation so reader threads and ExifTool workers shut down cleanly while preserving the checkpoint.
+  - `check_for_update()` / `install_update({ downloadUrl })` → Queries GitHub Releases API, compares `semver`, selects the platform-matching asset, downloads to the OS temp directory, and launches/reveals it natively.
 
 ---
 
@@ -251,48 +260,51 @@ flowchart TB
 takeout-studio/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml                  # Windows CI: npm build + cargo test
+│       ├── ci.yml                      # Cross-platform CI (Windows, macOS 15, Ubuntu 22.04)
+│       └── release.yml                 # Tag-triggered (v*) cross-platform release matrix
 ├── docs/
-│   └── screenshots/                # README application screenshots
+│   └── screenshots/                    # README application screenshots
 ├── public/
-│   └── icon.png                    # Titlebar icon asset
+│   └── icon.png                        # Titlebar icon asset
 ├── src/
 │   ├── components/
 │   │   ├── shell/
-│   │   │   ├── Titlebar.tsx        # Frameless custom window titlebar
-│   │   │   ├── Sidebar.tsx         # Navigation, theme swatches, mode toggle
-│   │   │   └── WorkflowStepper.tsx # 5-stage progress bar
-│   │   └── UpdateModal.tsx         # Formatted Markdown changelog & installer modal
+│   │   │   ├── Titlebar.tsx            # Custom frameless titlebar on Windows (native on macOS/Linux)
+│   │   │   ├── Sidebar.tsx             # Navigation, theme swatches, mode toggle
+│   │   │   └── WorkflowStepper.tsx     # 5-stage progress bar
+│   │   └── UpdateModal.tsx             # Formatted Markdown changelog & installer modal
 │   ├── screens/
-│   │   ├── OverviewScreen.tsx      # Archive summary, source mode & 6 audit categories
-│   │   ├── ImportAnalyzeScreen.tsx # Multi-folder & .zip/.tgz picker with source chips
-│   │   ├── ReviewScreen.tsx        # Timezone mode, resolution rules & file inspection
-│   │   ├── ProcessExportScreen.tsx # Destination, layouts, hardlinks, 4-col telemetry & Cancel
-│   │   ├── ReportsScreen.tsx       # Verification summary, hardlinks, JSON log & reset
-│   │   └── SettingsScreen.tsx      # Themes, App Updates, privacy guarantees & about
+│   │   ├── OverviewScreen.tsx          # Archive summary, source mode & 6 audit categories
+│   │   ├── ImportAnalyzeScreen.tsx     # Multi-folder & .zip/.tgz picker with source chips
+│   │   ├── ReviewScreen.tsx            # Timezone mode, resolution rules & file inspection
+│   │   ├── ProcessExportScreen.tsx     # Destination, checkpoints, layouts, hardlinks & 4-col telemetry
+│   │   ├── ReportsScreen.tsx           # Verification summary, hardlinks, resumed, JSON log & reset
+│   │   └── SettingsScreen.tsx          # Themes, App Updates, privacy guarantees & about
 │   ├── store/
-│   │   └── useWorkspaceStore.ts    # Zustand workspace & review state
-│   └── App.tsx                     # Shell layout, startup update check, screen routing
+│   │   └── useWorkspaceStore.ts        # Zustand workspace & review state
+│   └── App.tsx                         # Shell layout, startup update check, screen routing
 ├── src-tauri/
-│   ├── icons/                      # Generated Windows .ico and .png app icons
-│   ├── resources/                  # Bundled exiftool.exe, exiftool_files/ & notices
+│   ├── icons/                          # Generated .ico, .icns, and .png app icons
+│   ├── resources/                      # Bundled Windows exiftool.exe, exiftool_files/ & notices
 │   ├── src/
-│   │   ├── lib.rs                  # Tauri command registration & app entry
-│   │   ├── models.rs               # Shared Serde structs for IPC payloads
-│   │   ├── archive.rs              # Multi-folder / ZIP / TGZ layer, path normalization & infer
-│   │   ├── scanner.rs              # Parallel archive scanner & health auditor
-│   │   ├── matcher.rs              # 5-pass fuzzy JSON sidecar matcher & Trash detection
-│   │   ├── dates.rs                # kamadak-exif (+ OffsetTimeOriginal), regex & BOM strip
-│   │   ├── timezone.rs             # Offline GPS-to-IANA + DST lookup (tzf-rs + chrono-tz)
-│   │   ├── dedup.rs                # 3-stage BLAKE3 dedup & canonical album group selection
-│   │   ├── processor.rs            # Disk-aware export, exiftool -o, TGZ queue & hardlinks
-│   │   ├── updater.rs              # GitHub Releases semver updater
-│   │   └── tests.rs                # Unit, timezone DST, ZIP, TGZ & hardlink tests
-│   ├── Cargo.toml                  # Rust dependencies
-│   └── tauri.conf.json             # Tauri window, bundle, icon & resource config
-├── .gitattributes                  # Linguist rules for vendored ExifTool resources
-├── LICENSE                         # MIT License
-├── package.json                    # Frontend scripts & dependencies
+│   │   ├── lib.rs                      # Tauri command registration & OS-native open_folder/open_url
+│   │   ├── models.rs                   # Shared Serde structs for IPC payloads
+│   │   ├── archive.rs                  # Multi-folder / ZIP / TGZ layer, path normalization & infer
+│   │   ├── checkpoint.rs               # Append-only JSONL crash-resume & BLAKE3 config verification
+│   │   ├── scanner.rs                  # Parallel archive scanner & health auditor
+│   │   ├── matcher.rs                  # 5-pass fuzzy JSON sidecar matcher & Trash detection
+│   │   ├── dates.rs                    # kamadak-exif (+ OffsetTimeOriginal), regex & BOM strip
+│   │   ├── timezone.rs                 # Offline GPS-to-IANA + DST lookup (tzf-rs + chrono-tz)
+│   │   ├── dedup.rs                    # 3-stage BLAKE3 dedup & canonical album group selection
+│   │   ├── processor.rs                # Disk-aware export, exiftool -o, TGZ queue, checkpoints & hardlinks
+│   │   ├── updater.rs                  # Cross-platform GitHub Releases semver updater
+│   │   └── tests.rs                    # Unit, timezone DST, ZIP, TGZ, hardlink & checkpoint tests
+│   ├── Cargo.toml                      # Rust dependencies
+│   ├── tauri.conf.json                 # Base cross-platform Tauri config
+│   └── tauri.windows.conf.json         # Windows-specific Mica frameless window & ExifTool bundle
+├── .gitattributes                      # Linguist rules for vendored ExifTool resources
+├── LICENSE                             # MIT License
+├── package.json                        # Frontend scripts & dependencies
 └── README.md
 ```
 
@@ -304,38 +316,43 @@ takeout-studio/
 
 - **Node.js** (LTS) and **npm**
 - **Rust toolchain** (`rustup`, `cargo`)
-- **Microsoft C++ Build Tools** and **WebView2** (required by Tauri v2 on Windows)
-- **ExifTool** (optional for dev, required to test EXIF writes): place `exiftool.exe` and `exiftool_files/` inside `src-tauri/resources/` or on your system `PATH`.
+- **Platform build tools:**
+  - **Windows:** Microsoft C++ Build Tools + WebView2. Place `exiftool.exe` and `exiftool_files/` in `src-tauri/resources/` (or on `PATH`).
+  - **macOS:** Xcode Command Line Tools (`xcode-select --install`) and `brew install exiftool`.
+  - **Linux (Ubuntu/Debian):** `sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libimage-exiftool-perl`.
 
 ### Commands
 
-```powershell
+```bash
 # 1. Clone and install frontend dependencies
 git clone [https://github.com/nuweshhh/takeout-studio.git](https://github.com/nuweshhh/takeout-studio.git)
 cd takeout-studio
 npm install
 
-# 2. Run Rust unit, timezone DST, multi-ZIP, TGZ & hardlink tests (9 tests)
+# 2. Run Rust unit, timezone DST, multi-ZIP, TGZ, hardlink & checkpoint tests (10 tests)
 cargo test --manifest-path src-tauri/Cargo.toml
 
 # 3. Run in development mode (hot-reloading frontend + Rust backend)
 npm run tauri dev
 
-# 4. Build standalone Windows NSIS (.exe) and MSI (.msi) installers
+# 4. Build standalone installers for your current OS
 npm run tauri build
 ```
 
-Every push and pull request to `main` automatically runs `npm run build` and `cargo test` on `windows-latest` via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+### Continuous Integration & Releases
+
+- **[`.github/workflows/ci.yml`](.github/workflows/ci.yml):** Runs `npm run build` and `cargo test` across `windows-latest`, `macos-15`, and `ubuntu-22.04` on code pushes and pull requests to `main` (skipping docs-only changes via `paths-ignore`).
+- **[`.github/workflows/release.yml`](.github/workflows/release.yml):** Triggered by pushing a `v*` tag; builds Windows (`.exe`, `.msi`), macOS (`aarch64` & `x64` `.dmg`), and Linux (`.AppImage`, `.deb`) bundles automatically and attaches them to a draft GitHub Release.
 
 ---
 
 ## Privacy and Data Safety
 
-- **100% Local Media & Timezone Processing:** All archive indexing, hashing, extraction, file copying, GPS-to-timezone lookup (`tzf-rs` embedded dataset), and ExifTool metadata writing happen locally on your machine. No photos, videos, coordinates, or metadata ever leave your PC.
+- **100% Local Media & Timezone Processing:** All archive indexing, hashing, extraction, file copying, GPS-to-timezone lookup (`tzf-rs` embedded dataset), and ExifTool metadata writing happen locally on your machine. No photos, videos, coordinates, or metadata ever leave your computer.
 - **No Telemetry:** Takeout Studio includes zero analytics or crash-reporting services. The only optional network request is checking the public GitHub Releases API for newer app versions (toggleable in **Settings → App Updates**).
 - **Read-Only Sources & Path-Traversal Guards:** Your original Takeout folders, `.zip`, and `.tgz` archives are never modified, renamed, or deleted. Both ZIP Slip (`enclosed_name`) and Tar Slip (`sanitize_tar_path`) entries are rejected automatically.
-- **Pre-Flight Disk Space Check:** Compares required archive bytes against available space on the target drive before export starts.
-- **Graceful Cancellation & Error Isolation:** Clicking **Cancel** stops active reader threads and workers cleanly and shuts down ExifTool processes; per-file errors are isolated and logged in `ProcessReport` without crashing the run.
+- **Pre-Flight Disk Space & Crash Recovery:** Compares required archive bytes against available space on the target drive before export starts, and persists `.takeout-studio-checkpoint.jsonl` live so interruptions never force a full restart.
+- **Graceful Cancellation & Error Isolation:** Clicking **Cancel** stops active reader threads and workers cleanly, shuts down ExifTool processes, and preserves the checkpoint; per-file errors are isolated and logged in `ProcessReport` without crashing the run.
 - **Scoped ExifTool Writes:** Folder exports read sources via `exiftool -o <dest>` without modifying the original; `-overwrite_original` runs **only on newly extracted or copied files inside your destination folder**.
 
 ---
@@ -355,14 +372,14 @@ Every push and pull request to `main` automatically runs `npm run build` and `ca
 
 - **Photos:** Local wall-clock `DateTimeOriginal`, `CreateDate`, `ModifyDate`; EXIF 2.31 `OffsetTimeOriginal`, `OffsetTimeDigitized`, `OffsetTime`; `FileCreateDate`, `FileModifyDate`; `GPSLatitude`/`GPSLatitudeRef`, `GPSLongitude`/`GPSLongitudeRef` (with `0.0, 0.0` Null Island guard); `ImageDescription`, `XMP:Description`; optional `XMP:Rating=5` (Favorites) and `XMP:Subject` (People tags).
 - **Videos (`.mp4`, `.mov`, `.m4v`, `.3gp`):** UTC `QuickTime:CreateDate`, `QuickTime:ModifyDate`, `TrackCreateDate`, `MediaCreateDate` (per QuickTime spec); local-with-offset `Keys:CreationDate`; `FileCreateDate`, `FileModifyDate`; and `Keys:GPSCoordinates`.
-- **Smart EXIF Skip / Fallback:** Stamps Windows `FileCreateDate` and `FileModifyDate` natively in Rust from the true UTC Unix instant.
+- **Smart EXIF Skip / Fallback:** Stamps OS file modification times (and Windows creation times) natively in Rust from the true UTC Unix instant.
 
 ### Known Limitations
 
-- **Windows x64 only:** macOS and Linux builds are not currently supported.
+- **External ExifTool on macOS & Linux:** Windows installers bundle ExifTool automatically; macOS and Linux users install ExifTool once via Homebrew or their system package manager.
 - **Container format constraints:** ExifTool's ability to embed specific EXIF/GPS/offset tags varies by container format (for example, `.gif` or `.webm` do not support all standard EXIF tags).
-- **Hardlink filesystem support:** Zero-space album hardlinks require NTFS (same destination drive); on FAT32 or exFAT destinations, Takeout Studio automatically falls back to standard file copies.
-- **Unsigned installer:** Releases are not yet EV code-signed, so Windows Defender SmartScreen prompts on first launch.
+- **Hardlink filesystem support:** Zero-space album hardlinks require a hardlink-capable filesystem on the destination drive (NTFS on Windows, APFS on macOS, ext4/btrfs on Linux); on FAT32 or exFAT destinations, Takeout Studio automatically falls back to standard file copies.
+- **Unsigned binaries:** Releases are not yet EV code-signed or Apple notarized, so Windows SmartScreen or macOS Gatekeeper may prompt on first launch.
 
 ---
 
@@ -374,20 +391,20 @@ No. Scanning, deduplication, extraction, offline GPS-to-timezone lookup (`tzf-rs
 **Can I mix multiple extracted folders, `.zip`, and `.tgz` archives in one run?**
 Yes. On **Import & Analyze**, use **Add folder(s)** and **Add .zip / .tgz** to combine any mix of Takeout folders (`Takeout`, `Takeout 2`), `.zip`, and `.tgz` / `.tar.gz` archives. Paths are normalized internally so JSON sidecars match across source boundaries.
 
+**What happens if a large export is cancelled or my computer shuts down halfway through?**
+Takeout Studio writes an append-only `.takeout-studio-checkpoint.jsonl` file in your destination folder as each file finishes. Re-open Takeout Studio, select the same sources and destination folder, and click **Resume export** to skip all verified files that are already on disk. Once the export finishes cleanly with zero errors, the checkpoint file is removed automatically.
+
 **How does Takeout Studio handle UTC vs. local timezones?**
-By default (**GPS → Local fallback** in **Review**), Takeout Studio resolves each geotagged item's coordinates offline to its IANA timezone with historical DST, writing local wall-clock time + `OffsetTimeOriginal` to photos, UTC + `Keys:CreationDate` to QuickTime videos, and the true UTC instant to Windows NTFS file times. Photos without GPS fall back to your PC's local timezone (or you can force **System local** or **UTC**).
+By default (**GPS → Local fallback** in **Review**), Takeout Studio resolves each geotagged item's coordinates offline to its IANA timezone with historical DST, writing local wall-clock time + `OffsetTimeOriginal` to photos, UTC + `Keys:CreationDate` to QuickTime videos, and the true UTC instant to OS file times. Photos without GPS fall back to your system's local timezone (or you can force **System local** or **UTC**).
 
 **How do Album Hardlinks work, and what if my drive is exFAT?**
-With **Link albums (0 extra space)** enabled in **Process & Export**, each duplicate photo is exported once to your `YYYY/MM` or flat timeline, metadata is written first, and then NTFS hardlinks are created in `Albums/<Name>/` pointing to the exact same file on disk. If the destination filesystem does not support hardlinks (such as FAT32 or exFAT), it automatically falls back to copying.
+With **Link albums (0 extra space)** enabled in **Process & Export**, each duplicate photo is exported once to your `YYYY/MM` or flat timeline, metadata is written first, and then hardlinks are created in `Albums/<Name>/` pointing to the exact same file on disk. If the destination filesystem does not support hardlinks (such as FAT32 or exFAT), it automatically falls back to copying.
+
+**Why does macOS/Linux say ExifTool was not found?**
+Unlike Windows (which bundles `exiftool.exe`), macOS and Linux rely on a system ExifTool installation. Run `brew install exiftool` on macOS or `sudo apt install libimage-exiftool-perl` on Debian/Ubuntu, then re-select your destination folder to re-run the pre-flight check.
 
 **Why did Takeout Studio flag files under "Wrong file extensions"?**
 Apps like WhatsApp or older Google Photos exports sometimes save PNG, WebP, or HEIC files with a `.jpg` extension. ExifTool refuses to write metadata when the extension disagrees with the binary file header. Keeping **Auto-fix wrong extensions** enabled renames exported copies to their true extension before writing metadata.
-
-**What happens when a JSON sidecar is missing or has a suspicious date (`1970` / `2099`)?**
-In **Review**, you can recover missing dates from filenames (`IMG_`, `PXL_`, `VID_`, `Screenshot_`, WhatsApp) or parent folder years, skip unmatched files, or avoid stamping suspicious `1970`/future timestamps. Photos that already contain valid embedded camera EXIF are also highlighted so you know they are safe.
-
-**Can I stop a large export halfway through?**
-Yes. Click **Cancel** on the **Process & Export** screen to stop archive reader threads and workers cleanly and shut down ExifTool. Files already exported remain intact in your destination folder.
 
 ---
 
@@ -395,7 +412,7 @@ Yes. Click **Cancel** on the **Process & Export** screen to stop archive reader 
 
 Contributions, bug reports, and feature suggestions are welcome:
 
-1. **Bug Reports & Feature Requests:** Open an issue on [GitHub](https://github.com/nuweshhh/takeout-studio/issues) with your Windows version, steps to reproduce, and (if relevant) a redacted `takeout-studio-report.json`.
+1. **Bug Reports & Feature Requests:** Open an issue on [GitHub](https://github.com/nuweshhh/takeout-studio/issues) with your OS version, steps to reproduce, and (if relevant) a redacted `takeout-studio-report.json`.
 2. **Pull Requests:**
    - Fork the repository and create a focused branch.
    - Follow existing conventions: TypeScript functional components with Tailwind v4 theme variables (`var(--...)`) on the frontend, and idiomatic Rust modules in `src-tauri/src/` on the backend.
@@ -408,7 +425,7 @@ Contributions, bug reports, and feature suggestions are welcome:
 ### License
 
 - **Takeout Studio source code:** Licensed under the [MIT License](LICENSE).
-- **Bundled ExifTool binary:** Release builds bundle [ExifTool](https://exiftool.org/) by Phil Harvey, dual-licensed under the GNU GPL (v1 or later) and the Artistic License (same terms as Perl). See `src-tauri/resources/THIRD-PARTY-LICENSES.txt` for details.
+- **Bundled ExifTool binary (Windows):** Windows release builds bundle [ExifTool](https://exiftool.org/) by Phil Harvey, dual-licensed under the GNU GPL (v1 or later) and the Artistic License (same terms as Perl). See `src-tauri/resources/THIRD-PARTY-LICENSES.txt` for details.
 
 ### Author & Acknowledgements
 
