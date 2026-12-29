@@ -243,9 +243,10 @@ export component App inherits Window {
         }
         if page == 3: Page {
             title: "Report";
-            Card { Row { title: report; } }
+            // No word-wrap here: wrapped text reports too small a minimum height, so the card gets squeezed.
+            Card { VerticalLayout { padding: 16px; Text { text: report; } } }
             HorizontalLayout { alignment: start; Button { text: "Open output folder"; primary: true; enabled: output != ""; clicked => { open-output(); } } }
-            ListView { height: 240px; for e in errors: Text { text: e; wrap: word-wrap; } }
+            if errors.length > 0: ListView { height: 240px; for e in errors: Text { text: e; wrap: word-wrap; } }
         }
         if page == 4: Page {
             title: "About";
