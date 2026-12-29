@@ -92,10 +92,43 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+
+          # GitHub's /releases/tags/{tag} endpoint ignores draft releases,
+          # so look up the draft release by tag_name from the releases list.
+          RELEASE_JSON=$(gh api "repos/$REPO/releases" --jq "[.[] | select(.tag_name == \"$TAG_NAME\")][0]")
+          RELEASE_ID=$(echo "$RELEASE_JSON" | jq -r '.id // empty')
+
+          if [ -z "$RELEASE_ID" ]; then
+            echo "Could not find release for tag $TAG_NAME"
+            exit 1
+          fi
+
           mkdir -p release-assets
-          gh release download "$TAG_NAME" --repo "$REPO" --dir release-assets
           cd release-assets
-          rm -f SHA256SUMS.txt
+
+          # Download every non-checksum asset from the draft release
+          echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name != "SHA256SUMS.txt") | "\(.id)\t\(.name)"' | while IFS=$'\t' read -r ASSET_ID ASSET_NAME; do
+            echo "Downloading $ASSET_NAME..."
+            curl -fsSL \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/octet-stream" \
+              "https://api.github.com/repos/$REPO/releases/assets/$ASSET_ID" \
+              -o "$ASSET_NAME"
+          done
+
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          gh release upload "$TAG_NAME" SHA256SUMS.txt --repo "$REPO" --clobber
+
+          # Remove any previous SHA256SUMS.txt asset if re-running
+          OLD_SUM_ID=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name == "SHA256SUMS.txt") | .id // empty')
+          if [ -n "$OLD_SUM_ID" ]; then
+            gh api -X DELETE "repos/$REPO/releases/assets/$OLD_SUM_ID"
+          fi
+
+          # Upload SHA256SUMS.txt directly to the draft release
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Content-Type: text/plain" \
+            --data-binary @SHA256SUMS.txt \
+            "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=SHA256SUMS.txt" > /dev/null
