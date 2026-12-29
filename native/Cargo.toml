@@ -6,6 +6,9 @@ license = "MIT"
 
 [dependencies]
 slint = { version = "1", features = ["raw-window-handle-06"] }
+tauri = { path = "tauri-stub" }
+sysinfo = "0.40.5"
+include_dir = "0.7"
 rfd = "0.15"
 # engine dependencies, matching ../src-tauri
 serde = { version = "1", features = ["derive"] }

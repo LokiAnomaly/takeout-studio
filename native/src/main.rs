@@ -3,6 +3,8 @@
 // The engine is compiled straight from the Tauri crate, unchanged.
 #[path = "../../src-tauri/src/archive.rs"] mod archive;
 #[path = "../../src-tauri/src/dates.rs"] mod dates;
+#[path = "../../src-tauri/src/checkpoint.rs"] mod checkpoint;
+#[path = "../../src-tauri/src/processor/mod.rs"] mod processor;
 #[path = "../../src-tauri/src/dedup.rs"] mod dedup;
 #[path = "../../src-tauri/src/matcher.rs"] mod matcher;
 #[path = "../../src-tauri/src/models.rs"] mod models;
@@ -11,19 +13,139 @@
 
 slint::include_modules!();
 
+use processor::CancelToken;
+use processor::ProgressSink;
+use std::{cell::RefCell, rc::Rc};
+
+struct UiSink(slint::Weak<App>);
+impl ProgressSink for UiSink {
+    fn emit(&self, p: models::ProcessProgress) {
+        let _ = self.0.upgrade_in_event_loop(move |app| {
+            app.set_progress((p.percent / 100.0) as f32);
+            app.set_progress_text(format!("{}: {} of {}  {}", p.stage, p.current, p.total, p.current_file).into());
+        });
+    }
+}
+
+/// Unpacks the embedded ExifTool once and puts it on PATH, where the engine looks for it.
+#[cfg(windows)]
+fn setup_exiftool() -> std::io::Result<()> {
+    static FILES: include_dir::Dir = include_dir::include_dir!("$CARGO_MANIFEST_DIR/../src-tauri/resources");
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else { return Ok(()) };
+    let dir = std::path::PathBuf::from(base).join("TakeoutStudioNative").join(env!("CARGO_PKG_VERSION"));
+    let marker = dir.join(".complete");
+    if !marker.exists() {
+        std::fs::create_dir_all(&dir)?;
+        FILES.extract(&dir)?;
+        std::fs::write(marker, "")?;
+    }
+    let mut paths = vec![dir];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    if let Ok(joined) = std::env::join_paths(paths) {
+        // Safe: runs before any other thread starts.
+        unsafe { std::env::set_var("PATH", joined) };
+    }
+    Ok(())
+}
+
+fn decisions(app: &App) -> models::ReviewDecisions {
+    let pick = |i: i32, v: &[&str]| v[(i.max(0) as usize).min(v.len() - 1)].to_string();
+    serde_json::from_value(serde_json::json!({
+        "missing_date_rule": pick(app.get_missing_rule(), &["parse_filename", "use_folder_year", "skip"]),
+        "duplicate_rule": pick(app.get_duplicate_rule(), &["keep_first", "keep_all"]),
+        "ambiguous_rule": pick(app.get_ambiguous_rule(), &["skip", "use_first_match"]),
+        "output_mode": pick(app.get_output_mode(), &["preserve", "year_month", "flat"]),
+        "album_mode": pick(app.get_album_mode(), &["keep_separate", "hardlink", "merge", "skip_albums"]),
+        "skip_trash": app.get_skip_trash(),
+        "write_favorites": app.get_favorites(),
+        "write_people_tags": app.get_people(),
+        "fix_wrong_extensions": app.get_fix_extensions(),
+        "skip_corrupted": app.get_skip_corrupted(),
+    }))
+    .expect("field names match ReviewDecisions")
+}
+
 fn main() -> Result<(), slint::PlatformError> {
+    #[cfg(windows)]
+    let exiftool_error = setup_exiftool().err();
     let app = App::new()?;
-    let weak = app.as_weak();
+    #[cfg(windows)]
+    if let Some(e) = exiftool_error {
+        app.set_export_note(format!("Could not unpack ExifTool: {e}").into());
+    }
+    let sources = Rc::new(RefCell::new(Vec::<String>::new()));
+    let cancel = Rc::new(RefCell::new(CancelToken::new()));
+
+    let (weak, src) = (app.as_weak(), sources.clone());
     app.on_pick_folder(move || {
         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-            scan(weak.clone(), vec![dir.display().to_string()]);
+            *src.borrow_mut() = vec![dir.display().to_string()];
+            scan(weak.clone(), src.borrow().clone());
         }
     });
-    let weak = app.as_weak();
+    let (weak, src) = (app.as_weak(), sources.clone());
     app.on_pick_archives(move || {
         let dialog = rfd::FileDialog::new().add_filter("Takeout archives", &["zip", "tgz", "gz"]);
         if let Some(files) = dialog.pick_files() {
-            scan(weak.clone(), files.iter().map(|f| f.display().to_string()).collect());
+            *src.borrow_mut() = files.iter().map(|f| f.display().to_string()).collect();
+            scan(weak.clone(), src.borrow().clone());
+        }
+    });
+    let (weak, src) = (app.as_weak(), sources.clone());
+    app.on_pick_output(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let Some(dir) = rfd::FileDialog::new().pick_folder() else { return };
+        let out = dir.display().to_string();
+        let info = processor::check_preflight(None, &src.borrow(), &out, Some(&decisions(&app)));
+        let mut note = format!("{:.1} GB free.", info.available_bytes as f64 / 1e9);
+        if !info.exiftool_available {
+            note.push_str(" ExifTool was not found.");
+        }
+        if let Some(e) = &info.overlap_error {
+            note = e.clone();
+        }
+        app.set_can_resume(info.checkpoint.is_some());
+        app.set_output_ok(info.overlap_error.is_none() && info.exiftool_available);
+        app.set_output(out.into());
+        app.set_export_note(note.into());
+    });
+    let (weak, src, token) = (app.as_weak(), sources.clone(), cancel.clone());
+    app.on_start_export(move || {
+        let Some(app) = weak.upgrade() else { return };
+        *token.borrow_mut() = CancelToken::new();
+        let (cancel, paths, out) = (token.borrow().clone(), src.borrow().clone(), app.get_output().to_string());
+        let (d, resume, weak) = (decisions(&app), app.get_can_resume() && app.get_resume(), weak.clone());
+        app.set_exporting(true);
+        app.set_progress(0.0);
+        std::thread::spawn(move || {
+            let sink = UiSink(weak.clone());
+            let result = processor::run_export_with_sink(None, &sink, &cancel, &paths, &out, &d, resume);
+            let _ = weak.upgrade_in_event_loop(move |app| {
+                app.set_exporting(false);
+                match result {
+                    Ok(r) => {
+                        app.set_report(format!(
+                            "{}\nExported: {}\nMetadata written: {}\nSkipped: {}\nHardlinks: {}\nResumed: {}\nErrors: {}",
+                            if r.cancelled { "Export cancelled" } else { "Export complete" },
+                            r.exported_count, r.metadata_written, r.skipped_count,
+                            r.hardlinks_created, r.resumed_count, r.errors.len()
+                        ).into());
+                        let errors: Vec<slint::SharedString> =
+                            r.errors.iter().map(|e| format!("{}: {}", e.file, e.reason).into()).collect();
+                        app.set_errors(slint::ModelRc::new(slint::VecModel::from(errors)));
+                        app.set_page(3);
+                    }
+                    Err(e) => app.set_export_note(format!("Export failed: {e}").into()),
+                }
+            });
+        });
+    });
+    let token = cancel.clone();
+    app.on_cancel(move || token.borrow().cancel());
+    let weak = app.as_weak();
+    app.on_open_output(move || {
+        if let Some(app) = weak.upgrade() {
+            let _ = std::process::Command::new("explorer").arg(app.get_output().as_str()).spawn();
         }
     });
     app.show()?;

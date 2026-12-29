@@ -1,19 +1,63 @@
-import { Button, Palette, ProgressIndicator } from "std-widgets.slint";
+import { Button, Palette, ProgressIndicator, ComboBox, CheckBox, ListView, AboutSlint } from "std-widgets.slint";
 
 export struct Stat { label: string, value: string }
 
+component Page inherits VerticalLayout {
+    in property <string> title;
+    padding: 24px;
+    spacing: 10px;
+    alignment: start;
+    Text { text: root.title; font-size: 28px; font-weight: 600; }
+    @children
+}
+
+component Option inherits HorizontalLayout {
+    in property <string> label;
+    in property <[string]> model;
+    in-out property <int> index;
+    spacing: 12px;
+    Text { text: root.label; width: 150px; vertical-alignment: center; }
+    ComboBox { width: 220px; model: root.model; current-index <=> root.index; }
+}
+
 export component App inherits Window {
     title: "Takeout Studio";
+    icon: @image-url("../../src-tauri/icons/icon.png");
     preferred-width: 960px;
     preferred-height: 660px;
     min-width: 720px;
     min-height: 500px;
-    default-font-family: "Segoe UI Variable";
+    default-font-family: "Segoe UI";
     in property <bool> mica;
     in property <bool> busy;
     in property <bool> has-result;
     in property <string> status: "Choose your Takeout folder or archives.";
     in property <[Stat]> stats;
+    in-out property <int> page;
+    in-out property <int> missing-rule;
+    in-out property <int> duplicate-rule;
+    in-out property <int> ambiguous-rule;
+    in-out property <int> output-mode;
+    in-out property <int> album-mode;
+    in-out property <bool> skip-trash: true;
+    in-out property <bool> favorites: true;
+    in-out property <bool> people: true;
+    in-out property <bool> fix-extensions: true;
+    in-out property <bool> skip-corrupted: true;
+    in-out property <bool> resume: true;
+    in property <bool> can-resume;
+    in property <bool> output-ok;
+    in property <bool> exporting;
+    in property <float> progress;
+    in property <string> progress-text;
+    in property <string> output;
+    in property <string> export-note;
+    in property <string> report: "No export yet.";
+    in property <[string]> errors;
+    callback pick-output();
+    callback start-export();
+    callback cancel();
+    callback open-output();
     callback pick-folder();
     callback pick-archives();
     background: mica ? transparent : Palette.background;
@@ -23,16 +67,17 @@ export component App inherits Window {
             width: 200px;
             padding: 8px;
             alignment: start;
-            // Only Import is built in this prototype.
-            Rectangle {
+            spacing: 4px;
+            for name[i] in ["Import", "Review", "Export", "Report", "About"]: Rectangle {
                 height: 36px;
                 border-radius: 4px;
-                background: Palette.foreground.with-alpha(8%);
-                Rectangle { x: 0; width: 3px; height: 16px; border-radius: 2px; background: Palette.accent-background; }
-                Text { x: 14px; height: parent.height; text: "Import"; vertical-alignment: center; }
+                background: page == i ? Palette.foreground.with-alpha(8%) : touch.has-hover ? Palette.foreground.with-alpha(4%) : transparent;
+                if page == i: Rectangle { x: 0; width: 3px; height: 16px; border-radius: 2px; background: Palette.accent-background; }
+                Text { x: 14px; height: parent.height; text: name; vertical-alignment: center; }
+                touch := TouchArea { clicked => { page = i; } }
             }
         }
-        VerticalLayout {
+        if page == 0: VerticalLayout {
             padding: 24px;
             spacing: 16px;
             alignment: start;
@@ -40,8 +85,8 @@ export component App inherits Window {
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
-                Button { text: "Choose folder"; primary: true; enabled: !busy; clicked => { pick-folder(); } }
-                Button { text: "Choose archives"; enabled: !busy; clicked => { pick-archives(); } }
+                Button { text: "Choose folder"; primary: true; enabled: !busy && !exporting; clicked => { pick-folder(); } }
+                Button { text: "Choose archives"; enabled: !busy && !exporting; clicked => { pick-archives(); } }
             }
             Text { text: status; wrap: word-wrap; }
             if busy: ProgressIndicator { indeterminate: true; }
@@ -59,6 +104,41 @@ export component App inherits Window {
                     }
                 }
             }
+        }
+        if page == 1: Page {
+            title: "Review";
+            Option { label: "Missing dates"; model: ["Read from filename", "Use folder year", "Skip"]; index <=> missing-rule; }
+            Option { label: "Duplicates"; model: ["Keep first", "Keep all"]; index <=> duplicate-rule; }
+            Option { label: "Ambiguous matches"; model: ["Skip", "Use first match"]; index <=> ambiguous-rule; }
+            Option { label: "Folder layout"; model: ["Preserve", "Year and month", "Flat"]; index <=> output-mode; }
+            Option { label: "Albums"; model: ["Keep separate", "Hardlink", "Merge", "Skip albums"]; index <=> album-mode; }
+            CheckBox { text: "Skip trash"; checked <=> skip-trash; }
+            CheckBox { text: "Write favorites"; checked <=> favorites; }
+            CheckBox { text: "Write people tags"; checked <=> people; }
+            CheckBox { text: "Fix wrong extensions"; checked <=> fix-extensions; }
+            CheckBox { text: "Skip corrupted files"; checked <=> skip-corrupted; }
+        }
+        if page == 2: Page {
+            title: "Export";
+            Button { text: "Choose destination"; enabled: has-result && !exporting; clicked => { pick-output(); } }
+            Text { text: has-result ? output : "Scan a source on the Import page first."; wrap: word-wrap; }
+            Text { text: export-note; wrap: word-wrap; }
+            if can-resume: CheckBox { text: "Resume the previous export"; checked <=> resume; }
+            Button { text: exporting ? "Cancel" : "Start export"; primary: true; enabled: exporting || (has-result && output-ok);
+                clicked => { if exporting { cancel(); } else { start-export(); } } }
+            if exporting: ProgressIndicator { progress: root.progress; }
+            if exporting: Text { text: progress-text; overflow: elide; }
+        }
+        if page == 3: Page {
+            title: "Report";
+            Text { text: report; }
+            Button { text: "Open output folder"; enabled: output != ""; clicked => { open-output(); } }
+            ListView { height: 240px; for e in errors: Text { text: e; wrap: word-wrap; } }
+        }
+        if page == 4: Page {
+            title: "About";
+            Text { text: "A native Slint interface for Takeout Studio by nuweshhh (MIT).\nMetadata is written by ExifTool."; wrap: word-wrap; }
+            AboutSlint { }
         }
     }
 }
