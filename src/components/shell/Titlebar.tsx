@@ -1,10 +1,8 @@
 import { Minus, Square, X } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isMac, isWindows } from "../../utils/format";
 
 const appWindow = getCurrentWindow();
-const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
-const isWindows = /Windows/i.test(ua);
-const isMac = /Macintosh|Mac OS X/i.test(ua);
 
 export function Titlebar() {
   if (!isWindows && !isMac) {
@@ -15,7 +13,7 @@ export function Titlebar() {
     return (
       <header
         data-tauri-drag-region
-        className="h-10 shrink-0 flex items-center justify-between pl-20 pr-4 text-[var(--text-secondary)] select-none"
+        className="h-10 shrink-0 flex items-center justify-between pl-20 pr-4 bg-[var(--bg-canvas)] text-[var(--text-secondary)] select-none"
       >
         <div
           data-tauri-drag-region
@@ -36,7 +34,7 @@ export function Titlebar() {
   return (
     <header
       data-tauri-drag-region
-      className="h-9 shrink-0 flex items-center justify-between pl-4 text-[var(--text-secondary)] select-none"
+      className="h-9 shrink-0 flex items-center justify-between pl-4 bg-[var(--bg-canvas)] text-[var(--text-secondary)] select-none"
     >
       <div
         data-tauri-drag-region
@@ -52,25 +50,28 @@ export function Titlebar() {
 
       <div className="flex items-center h-full">
         <button
+          type="button"
           onClick={() => appWindow.minimize()}
-          aria-label="Minimize"
-          className="h-full w-11 flex items-center justify-center hover:bg-[var(--surface-glass-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+          aria-label="Minimize window"
+          className="h-full w-11 flex items-center justify-center hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)] transition-colors duration-120 cursor-pointer"
         >
-          <Minus className="w-3.5 h-3.5" />
+          <Minus className="w-4 h-4" strokeWidth={1.5} />
         </button>
         <button
+          type="button"
           onClick={() => appWindow.toggleMaximize()}
-          aria-label="Maximize"
-          className="h-full w-11 flex items-center justify-center hover:bg-[var(--surface-glass-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+          aria-label="Toggle maximize window"
+          className="h-full w-11 flex items-center justify-center hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)] transition-colors duration-120 cursor-pointer"
         >
-          <Square className="w-3 h-3" />
+          <Square className="w-3.5 h-3.5" strokeWidth={1.5} />
         </button>
         <button
+          type="button"
           onClick={() => appWindow.close()}
-          aria-label="Close"
-          className="h-full w-11 flex items-center justify-center hover:bg-red-500/80 hover:text-white transition-colors cursor-pointer"
+          aria-label="Close window"
+          className="h-full w-11 flex items-center justify-center hover:bg-[var(--danger)] hover:text-white transition-colors duration-120 cursor-pointer"
         >
-          <X className="w-3.5 h-3.5" />
+          <X className="w-4 h-4" strokeWidth={1.5} />
         </button>
       </div>
     </header>
