@@ -5,7 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-slint = { version = "1", features = ["raw-window-handle-06"] }
+slint = { version = "=1.19.1", features = ["raw-window-handle-06"] }
 tauri = { path = "tauri-stub" }
 sysinfo = "0.40.5"
 include_dir = "0.7"
@@ -31,4 +31,4 @@ infer = "0.16"
 window-vibrancy = "0.6"
 
 [build-dependencies]
-slint-build = "1"
+slint-build = "=1.19.1"

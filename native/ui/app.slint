@@ -1,30 +1,60 @@
-import { Button, Palette, ProgressIndicator, ComboBox, CheckBox, ListView, AboutSlint } from "std-widgets.slint";
+import { Button, Palette, ProgressIndicator, ComboBox, Switch, ListView, ScrollView, AboutSlint } from "std-widgets.slint";
 
 export struct Stat { label: string, value: string }
 
-component Page inherits VerticalLayout {
+component Card inherits Rectangle {
+    border-radius: 7px;
+    background: Palette.color-scheme == ColorScheme.dark ? #ffffff0d : #ffffffb3;
+    VerticalLayout { @children }
+}
+
+component Row inherits HorizontalLayout {
     in property <string> title;
-    padding: 24px;
-    spacing: 10px;
-    alignment: start;
-    Text { text: root.title; font-size: 28px; font-weight: 600; }
+    in property <string> note;
+    padding: 10px;
+    padding-left: 16px;
+    padding-right: 16px;
+    spacing: 12px;
+    min-height: 52px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        Text { text: root.title; wrap: word-wrap; }
+        if root.note != "": Text { text: root.note; font-size: 12px; opacity: 0.65; wrap: word-wrap; }
+    }
     @children
 }
 
-component Option inherits HorizontalLayout {
-    in property <string> label;
+component Page inherits ScrollView {
+    in property <string> title;
+    VerticalLayout {
+        padding: 24px;
+        spacing: 12px;
+        alignment: start;
+        Text { text: root.title; font-size: 28px; font-weight: 600; }
+        @children
+    }
+}
+
+component Option inherits Row {
     in property <[string]> model;
     in-out property <int> index;
-    spacing: 12px;
-    Text { text: root.label; width: 150px; vertical-alignment: center; }
-    ComboBox { width: 220px; model: root.model; current-index <=> root.index; }
+    VerticalLayout {
+        alignment: center;
+        ComboBox { width: 220px; model: root.model; current-index <=> root.index; }
+    }
+}
+
+component Toggle inherits Row {
+    in-out property <bool> on;
+    Switch { text: ""; checked <=> root.on; }
 }
 
 export component App inherits Window {
     title: "Takeout Studio";
     icon: @image-url("../../src-tauri/icons/icon.png");
-    preferred-width: 960px;
-    preferred-height: 660px;
+    preferred-width: 1000px;
+    preferred-height: 700px;
     min-width: 720px;
     min-height: 500px;
     default-font-family: "Segoe UI";
@@ -60,84 +90,99 @@ export component App inherits Window {
     callback open-output();
     callback pick-folder();
     callback pick-archives();
+    in property <string> needed;
     background: mica ? transparent : Palette.background;
+
+    // A neutral layer over Mica keeps the wallpaper tint subtle.
+    Rectangle {
+        background: Palette.color-scheme == ColorScheme.dark ? #202020 : #f3f3f3;
+        opacity: mica ? 0.85 : 1;
+    }
 
     HorizontalLayout {
         VerticalLayout {
             width: 200px;
             padding: 8px;
-            alignment: start;
             spacing: 4px;
-            for name[i] in ["Import", "Review", "Export", "Report", "About"]: Rectangle {
+            alignment: start;
+            for item[i] in [
+                { name: "Import", icon: @image-url("icons/import.svg") },
+                { name: "Review", icon: @image-url("icons/review.svg") },
+                { name: "Export", icon: @image-url("icons/export.svg") },
+                { name: "Report", icon: @image-url("icons/report.svg") },
+                { name: "About", icon: @image-url("icons/about.svg") },
+            ]: Rectangle {
                 height: 36px;
-                border-radius: 4px;
+                border-radius: 5px;
                 background: page == i ? Palette.foreground.with-alpha(8%) : touch.has-hover ? Palette.foreground.with-alpha(4%) : transparent;
                 if page == i: Rectangle { x: 0; width: 3px; height: 16px; border-radius: 2px; background: Palette.accent-background; }
-                Text { x: 14px; height: parent.height; text: name; vertical-alignment: center; }
+                Image { x: 14px; y: 9px; width: 18px; height: 18px; source: item.icon; colorize: Palette.foreground; }
+                Text { x: 44px; height: parent.height; text: item.name; vertical-alignment: center; }
                 touch := TouchArea { clicked => { page = i; } }
             }
         }
-        if page == 0: VerticalLayout {
-            padding: 24px;
-            spacing: 16px;
-            alignment: start;
-            Text { text: "Import"; font-size: 28px; font-weight: 600; }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: start;
-                Button { text: "Choose folder"; primary: true; enabled: !busy && !exporting; clicked => { pick-folder(); } }
-                Button { text: "Choose archives"; enabled: !busy && !exporting; clicked => { pick-archives(); } }
-            }
-            Text { text: status; wrap: word-wrap; }
-            if busy: ProgressIndicator { indeterminate: true; }
-            if has-result: VerticalLayout {
-                spacing: 4px;
-                for stat in stats: Rectangle {
-                    height: 44px;
-                    border-radius: 6px;
-                    background: Palette.foreground.with-alpha(5%);
-                    HorizontalLayout {
-                        padding-left: 14px;
-                        padding-right: 14px;
-                        Text { text: stat.label; vertical-alignment: center; }
-                        Text { text: stat.value; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
-                    }
+
+        if page == 0: Page {
+            title: "Import";
+            Card {
+                Row {
+                    title: "Google Takeout source";
+                    note: status;
+                    VerticalLayout { alignment: center; Button { text: "Choose folder"; primary: true; enabled: !busy && !exporting; clicked => { pick-folder(); } } }
+                    VerticalLayout { alignment: center; Button { text: "Choose archives"; enabled: !busy && !exporting; clicked => { pick-archives(); } } }
                 }
+            }
+            if busy: ProgressIndicator { indeterminate: true; }
+            if has-result: Card {
+                for stat in stats: Row { title: stat.label; Text { text: stat.value; font-weight: 600; vertical-alignment: center; } }
             }
         }
         if page == 1: Page {
             title: "Review";
-            Option { label: "Missing dates"; model: ["Read from filename", "Use folder year", "Skip"]; index <=> missing-rule; }
-            Option { label: "Duplicates"; model: ["Keep first", "Keep all"]; index <=> duplicate-rule; }
-            Option { label: "Ambiguous matches"; model: ["Skip", "Use first match"]; index <=> ambiguous-rule; }
-            Option { label: "Folder layout"; model: ["Preserve", "Year and month", "Flat"]; index <=> output-mode; }
-            Option { label: "Albums"; model: ["Keep separate", "Hardlink", "Merge", "Skip albums"]; index <=> album-mode; }
-            CheckBox { text: "Skip trash"; checked <=> skip-trash; }
-            CheckBox { text: "Write favorites"; checked <=> favorites; }
-            CheckBox { text: "Write people tags"; checked <=> people; }
-            CheckBox { text: "Fix wrong extensions"; checked <=> fix-extensions; }
-            CheckBox { text: "Skip corrupted files"; checked <=> skip-corrupted; }
+            Card {
+                Option { title: "Missing dates"; model: ["Read from filename", "Use folder year", "Skip"]; index <=> missing-rule; }
+                Option { title: "Duplicates"; model: ["Keep first", "Keep all"]; index <=> duplicate-rule; }
+                Option { title: "Ambiguous matches"; model: ["Skip", "Use first match"]; index <=> ambiguous-rule; }
+                Option { title: "Folder layout"; model: ["Preserve", "Year and month", "Flat"]; index <=> output-mode; }
+                Option { title: "Albums"; model: ["Keep separate", "Hardlink", "Merge", "Skip albums"]; index <=> album-mode; }
+            }
+            Card {
+                Toggle { title: "Skip trash"; on <=> skip-trash; }
+                Toggle { title: "Write favorites"; on <=> favorites; }
+                Toggle { title: "Write people tags"; on <=> people; }
+                Toggle { title: "Fix wrong extensions"; on <=> fix-extensions; }
+                Toggle { title: "Skip corrupted files"; on <=> skip-corrupted; }
+            }
         }
         if page == 2: Page {
             title: "Export";
-            Button { text: "Choose destination"; enabled: has-result && !exporting; clicked => { pick-output(); } }
-            Text { text: has-result ? output : "Scan a source on the Import page first."; wrap: word-wrap; }
-            Text { text: export-note; wrap: word-wrap; }
-            if can-resume: CheckBox { text: "Resume the previous export"; checked <=> resume; }
-            Button { text: exporting ? "Cancel" : "Start export"; primary: true; enabled: exporting || (has-result && output-ok);
-                clicked => { if exporting { cancel(); } else { start-export(); } } }
+            Card {
+                Row {
+                    title: "Destination";
+                    note: !has-result ? "Scan a source on the Import page first." : output == "" ? "No folder chosen." : output;
+                    VerticalLayout { alignment: center; Button { text: "Choose destination"; enabled: has-result && !exporting; clicked => { pick-output(); } } }
+                }
+                if has-result: Row { title: "Space needed"; note: needed; }
+                if export-note != "": Row { title: "Destination drive"; note: export-note; }
+                if can-resume: Toggle { title: "Resume the previous export"; on <=> resume; }
+            }
+            HorizontalLayout {
+                alignment: start;
+                Button { text: exporting ? "Cancel" : "Start export"; primary: true; enabled: exporting || (has-result && output-ok);
+                    clicked => { if exporting { cancel(); } else { start-export(); } } }
+            }
             if exporting: ProgressIndicator { progress: root.progress; }
             if exporting: Text { text: progress-text; overflow: elide; }
         }
         if page == 3: Page {
             title: "Report";
-            Text { text: report; }
-            Button { text: "Open output folder"; enabled: output != ""; clicked => { open-output(); } }
+            Card { Row { title: report; } }
+            HorizontalLayout { alignment: start; Button { text: "Open output folder"; enabled: output != ""; clicked => { open-output(); } } }
             ListView { height: 240px; for e in errors: Text { text: e; wrap: word-wrap; } }
         }
         if page == 4: Page {
             title: "About";
-            Text { text: "A native Slint interface for Takeout Studio by nuweshhh (MIT).\nMetadata is written by ExifTool."; wrap: word-wrap; }
+            Card { Row { title: "Takeout Studio"; note: "A native Slint interface for Takeout Studio by nuweshhh (MIT). Metadata is written by ExifTool."; } }
             AboutSlint { }
         }
     }

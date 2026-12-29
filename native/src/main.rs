@@ -99,7 +99,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let Some(dir) = rfd::FileDialog::new().pick_folder() else { return };
         let out = dir.display().to_string();
         let info = processor::check_preflight(None, &src.borrow(), &out, Some(&decisions(&app)));
-        let mut note = format!("{:.1} GB free.", info.available_bytes as f64 / 1e9);
+        let mut note = format!("{} free.", human(info.available_bytes));
         if !info.exiftool_available {
             note.push_str(" ExifTool was not found.");
         }
@@ -126,8 +126,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 app.set_exporting(false);
                 match result {
                     Ok(r) => {
+                        let written = human(folder_size(std::path::Path::new(app.get_output().as_str())));
                         app.set_report(format!(
-                            "{}\nExported: {}\nMetadata written: {}\nSkipped: {}\nHardlinks: {}\nResumed: {}\nErrors: {}",
+                            "Output folder size: {written}\n{}\nExported: {}\nMetadata written: {}\nSkipped: {}\nHardlinks: {}\nResumed: {}\nErrors: {}",
                             if r.cancelled { "Export cancelled" } else { "Export complete" },
                             r.exported_count, r.metadata_written, r.skipped_count,
                             r.hardlinks_created, r.resumed_count, r.errors.len()
@@ -167,6 +168,27 @@ fn main() -> Result<(), slint::PlatformError> {
     slint::run_event_loop()
 }
 
+/// Binary units, as Windows Explorer shows them.
+fn human(bytes: u64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    let (mut n, mut i) = (bytes as f64, 0);
+    while n >= 1024.0 && i < units.len() - 1 {
+        n /= 1024.0;
+        i += 1;
+    }
+    format!("{n:.1} {}", units[i])
+}
+
+fn folder_size(dir: &std::path::Path) -> u64 {
+    jwalk::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
 fn scan(weak: slint::Weak<App>, paths: Vec<String>) {
     let Some(app) = weak.upgrade() else { return };
     app.set_busy(true);
@@ -179,7 +201,7 @@ fn scan(weak: slint::Weak<App>, paths: Vec<String>) {
             match result {
                 Ok(s) => {
                     app.set_status(s.source_path.as_str().into());
-                    let rows: Vec<Stat> = [
+                    let mut rows: Vec<Stat> = [
                         ("Photos", s.photos_found),
                         ("Videos", s.videos_found),
                         ("JSON sidecars", s.json_sidecars),
@@ -190,6 +212,14 @@ fn scan(weak: slint::Weak<App>, paths: Vec<String>) {
                     .into_iter()
                     .map(|(label, n)| Stat { label: label.into(), value: n.to_string().into() })
                     .collect();
+                    let mut size = |label: &str, value: String| rows.push(Stat { label: label.into(), value: value.into() });
+                    let packed: u64 = paths.iter().filter_map(|p| std::fs::metadata(p).ok()).filter(|m| m.is_file()).map(|m| m.len()).sum();
+                    if packed > 0 {
+                        size("Archive size on disk", human(packed));
+                    }
+                    size("Source size (unpacked)", human(s.total_bytes));
+                    size("Estimated output", format!("up to {}", human(s.total_bytes)));
+                    app.set_needed(format!("Up to about {}", human(s.total_bytes)).into());
                     app.set_stats(slint::ModelRc::new(slint::VecModel::from(rows)));
                     app.set_has_result(true);
                 }
