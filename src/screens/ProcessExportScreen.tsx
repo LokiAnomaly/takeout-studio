@@ -42,6 +42,7 @@ interface PreflightInfo {
   availableBytes: number;
   exiftoolAvailable: boolean;
   checkpoint: CheckpointInfo | null;
+  overlapError: string | null;
 }
 
 interface ProcessProgress {
@@ -110,6 +111,12 @@ export function ProcessExportScreen() {
     timezoneMode: decisions.timezoneMode,
   };
 
+  const resolvedSources = scanSummary
+    ? scanSummary.sourcePaths && scanSummary.sourcePaths.length > 0
+      ? scanSummary.sourcePaths
+      : [scanSummary.sourcePath]
+    : [];
+
   useEffect(() => {
     const unlistenPromise = listen<ProcessProgress>("process-progress", (e) => {
       setProgress(e.payload);
@@ -125,6 +132,7 @@ export function ProcessExportScreen() {
       return;
     }
     invoke<PreflightInfo>("check_preflight", {
+      sourcePaths: resolvedSources,
       outputPath,
       decisions: decisionsPayload,
     })
@@ -136,6 +144,7 @@ export function ProcessExportScreen() {
       })
       .catch(() => setPreflight(null));
   }, [
+    scanSummary,
     outputPath,
     isProcessing,
     processReport,
@@ -177,13 +186,15 @@ export function ProcessExportScreen() {
   }
 
   const activeCheckpoint = preflight?.checkpoint ?? null;
-  const willResume = Boolean(activeCheckpoint && resumeFromCheckpoint);
+  const overlapError = preflight?.overlapError ?? null;
+  const willResume = Boolean(activeCheckpoint && resumeFromCheckpoint && !overlapError);
 
   const hasEnoughSpace =
     preflight !== null &&
     (preflight.availableBytes >= scanSummary.totalBytes || willResume);
 
-  const canStart = Boolean(outputPath) && hasEnoughSpace && !isProcessing;
+  const canStart =
+    Boolean(outputPath) && hasEnoughSpace && !overlapError && !isProcessing;
 
   async function handlePickOutput() {
     setError(null);
@@ -206,14 +217,9 @@ export function ProcessExportScreen() {
     setIsCancelling(false);
     setIsProcessing(true);
 
-    const sources =
-      scanSummary.sourcePaths && scanSummary.sourcePaths.length > 0
-        ? scanSummary.sourcePaths
-        : [scanSummary.sourcePath];
-
     try {
       const report = await invoke<ProcessReport>("start_export", {
-        sourcePaths: sources,
+        sourcePaths: resolvedSources,
         outputPath,
         decisions: decisionsPayload,
         resume: willResume,
@@ -260,6 +266,8 @@ export function ProcessExportScreen() {
     ? "Export complete. Open Reports to inspect the full verification summary."
     : !outputPath
     ? "Select a destination folder above to run disk-space and engine checks."
+    : overlapError
+    ? overlapError
     : !hasEnoughSpace
     ? "Not enough free disk space on the selected drive."
     : willResume && activeCheckpoint
@@ -298,6 +306,13 @@ export function ProcessExportScreen() {
               Choose folder
             </button>
           </div>
+
+          {overlapError && (
+            <div className="matte-surface rounded-xl p-3.5 border border-red-400/40 text-xs text-red-400 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{overlapError}</span>
+            </div>
+          )}
 
           {preflight && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
@@ -338,7 +353,7 @@ export function ProcessExportScreen() {
           )}
 
           {/* Crash-Resume Checkpoint Banner */}
-          {activeCheckpoint && !isProcessing && (
+          {activeCheckpoint && !overlapError && !isProcessing && (
             <div className="matte-surface rounded-xl p-4 border border-[var(--accent)]/40 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0">

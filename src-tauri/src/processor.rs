@@ -15,9 +15,10 @@ use flate2::read::GzDecoder;
 use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -42,6 +43,147 @@ pub fn request_cancel() {
 
 fn is_quicktime_video(path: &Path) -> bool {
     archive::is_ext(path, QUICKTIME_VIDEO_EXTS)
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{}", stripped));
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Canonicalizes `path` even when leaf folders do not exist yet by resolving the deepest
+/// existing ancestor through symlinks, stripping Windows `\\?\` prefixes, and re-attaching
+/// any not-yet-created trailing segments.
+fn canonicalize_allowing_missing(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let lex = lexical_normalize(&abs);
+
+    let mut missing_tail: Vec<OsString> = Vec::new();
+    let mut cur = lex.as_path();
+
+    loop {
+        if cur.exists() {
+            let mut base = fs::canonicalize(cur)
+                .map(strip_windows_verbatim_prefix)
+                .unwrap_or_else(|_| cur.to_path_buf());
+            for seg in missing_tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return strip_windows_verbatim_prefix(base);
+        }
+
+        if let Some(name) = cur.file_name() {
+            missing_tail.push(name.to_os_string());
+        }
+
+        match cur.parent() {
+            Some(parent) if parent != cur => cur = parent,
+            _ => return strip_windows_verbatim_prefix(lex),
+        }
+    }
+}
+
+fn normalize_for_overlap_cmp(path: &Path) -> PathBuf {
+    let resolved = canonicalize_allowing_missing(path);
+    #[cfg(windows)]
+    {
+        PathBuf::from(resolved.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+/// Blocks exporting into a source folder, inside a source folder, or into a parent directory
+/// containing a source folder (which would pollute future scans/resumes).
+pub fn validate_source_dest_overlap(
+    source_paths: &[String],
+    output_path: &str,
+) -> Result<(), String> {
+    if output_path.trim().is_empty() {
+        return Ok(());
+    }
+
+    let out_raw = Path::new(output_path);
+    if archive::has_unsafe_path_chars(out_raw) {
+        return Err("Destination path contains unsupported control characters.".into());
+    }
+
+    let norm_dest = normalize_for_overlap_cmp(out_raw);
+
+    for raw_src in source_paths {
+        if raw_src.trim().is_empty() {
+            continue;
+        }
+        let src_path = Path::new(raw_src);
+        let norm_src = normalize_for_overlap_cmp(src_path);
+
+        if src_path.is_file() {
+            if norm_dest == norm_src {
+                return Err(
+                    "Destination cannot be the same path as a selected source archive.".into(),
+                );
+            }
+            continue;
+        }
+
+        if norm_dest == norm_src {
+            return Err(
+                "Destination folder cannot be the same as a source folder. Choose a separate folder."
+                    .into(),
+            );
+        }
+        if norm_dest.starts_with(&norm_src) {
+            return Err(
+                "Destination folder cannot be inside a source folder. Choose a separate location outside your Takeout directory."
+                    .into(),
+            );
+        }
+        if norm_src.starts_with(&norm_dest) {
+            return Err(
+                "Destination folder cannot be a parent of a source folder. Choose a separate folder."
+                    .into(),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Verifies that no argument sent to ExifTool's `-@ -` newline-delimited stdin stream
+/// contains CR, LF, or NUL characters that could split or inject argument boundaries.
+pub fn validate_exiftool_args(args: &[String]) -> bool {
+    args.iter()
+        .all(|arg| !arg.chars().any(|c| matches!(c, '\r' | '\n' | '\0')))
 }
 
 #[cfg(target_os = "macos")]
@@ -220,6 +362,7 @@ fn is_hdd_involved(source_paths: &[String], output_path: &Path) -> bool {
 
 pub fn check_preflight(
     app: Option<&AppHandle>,
+    source_paths: &[String],
     output_path: &str,
     decisions: Option<&ReviewDecisions>,
 ) -> PreflightInfo {
@@ -237,12 +380,18 @@ pub fn check_preflight(
         .map(|s| s.success())
         .unwrap_or(false);
 
-    let checkpoint = checkpoint::inspect_checkpoint(target, decisions);
+    let overlap_error = validate_source_dest_overlap(source_paths, output_path).err();
+    let checkpoint = if overlap_error.is_none() {
+        checkpoint::inspect_checkpoint(target, decisions)
+    } else {
+        None
+    };
 
     PreflightInfo {
         available_bytes,
         exiftool_available,
         checkpoint,
+        overlap_error,
     }
 }
 
@@ -343,7 +492,7 @@ impl ParsedMetadata {
 
 fn sanitize_single_line(s: &str) -> String {
     s.replace("\r\n", " ")
-        .replace(['\r', '\n'], " ")
+        .replace(['\r', '\n', '\0'], " ")
         .trim()
         .to_string()
 }
@@ -531,6 +680,9 @@ impl ExifWorker {
     }
 
     fn execute_args(&mut self, args: &[String]) -> bool {
+        if !validate_exiftool_args(args) {
+            return false;
+        }
         for arg in args {
             if writeln!(self.stdin, "{}", arg).is_err() {
                 return false;
@@ -565,6 +717,9 @@ impl ExifWorker {
         meta: &ParsedMetadata,
         decisions: &ReviewDecisions,
     ) -> bool {
+        if archive::has_unsafe_path_chars(src) || archive::has_unsafe_path_chars(dest) {
+            return false;
+        }
         let mut args = Self::build_tag_args(dest, meta, decisions);
         if args.is_empty() {
             return false;
@@ -585,6 +740,9 @@ impl ExifWorker {
         meta: &ParsedMetadata,
         decisions: &ReviewDecisions,
     ) -> bool {
+        if archive::has_unsafe_path_chars(dest) {
+            return false;
+        }
         let mut args = Self::build_tag_args(dest, meta, decisions);
         if args.is_empty() {
             return false;
@@ -968,6 +1126,8 @@ pub fn run_export_sources(
     decisions: &ReviewDecisions,
     resume: bool,
 ) -> Result<ProcessReport, String> {
+    validate_source_dest_overlap(source_paths, output_path)?;
+
     EXPORT_CANCELLED.store(false, Ordering::SeqCst);
 
     let out_root = Path::new(output_path);
@@ -1947,7 +2107,10 @@ pub fn run_export_sources(
         }
     });
 
-    // Drop the writer before deleting the checkpoint file (required on Windows)
+    // Flush & sync checkpoint durability before releasing handle (required on Windows before deletion)
+    if let Some(cw) = checkpoint_writer.as_deref() {
+        cw.flush_and_sync();
+    }
     drop(checkpoint_writer);
 
     let was_cancelled = EXPORT_CANCELLED.load(Ordering::Relaxed);

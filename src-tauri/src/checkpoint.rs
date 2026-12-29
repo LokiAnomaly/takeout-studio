@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 pub const CHECKPOINT_FILENAME: &str = ".takeout-studio-checkpoint.jsonl";
 const CHECKPOINT_VERSION: u32 = 1;
+const SYNC_EVERY_N_RECORDS: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -25,6 +26,8 @@ enum CheckpointRecord {
 pub struct DoneEntry {
     pub key: String,
     pub dest_rel: String,
+    #[serde(default)]
+    pub dest_size: Option<u64>,
     pub metadata_written: bool,
     pub hardlinks: u64,
 }
@@ -68,7 +71,8 @@ pub fn compute_config_hash(d: &ReviewDecisions) -> String {
 }
 
 /// Reads an existing checkpoint, ignores any truncated/corrupted trailing line
-/// from a hard power cut, and retains only entries whose exported file still exists on disk.
+/// from a hard power cut, and retains only entries whose exported file still exists
+/// on disk with the expected byte size.
 pub fn load_valid_checkpoint(out_root: &Path) -> Option<LoadedCheckpoint> {
     let path = checkpoint_path(out_root);
     let file = File::open(&path).ok()?;
@@ -105,10 +109,19 @@ pub fn load_valid_checkpoint(out_root: &Path) -> Option<LoadedCheckpoint> {
                     continue;
                 }
                 let full_dest = out_root.join(&entry.dest_rel);
-                if full_dest.is_file() {
-                    seen_keys.insert(entry.key.clone());
-                    entries.push(entry);
+                let Ok(meta) = fs::metadata(&full_dest) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
                 }
+                if let Some(expected_size) = entry.dest_size {
+                    if meta.len() != expected_size {
+                        continue;
+                    }
+                }
+                seen_keys.insert(entry.key.clone());
+                entries.push(entry);
             }
         }
     }
@@ -146,13 +159,19 @@ pub fn remove_checkpoint(out_root: &Path) {
     let _ = fs::remove_file(checkpoint_path(out_root));
 }
 
+struct WriterState {
+    file: File,
+    pending_since_sync: usize,
+}
+
 pub struct CheckpointWriter {
-    file: Mutex<File>,
+    state: Mutex<WriterState>,
 }
 
 impl CheckpointWriter {
     /// Creates or rewrites `.takeout-studio-checkpoint.jsonl` with a fresh header
-    /// and any verified resumed entries, then keeps the handle open for line-by-line appends.
+    /// and any verified resumed entries, syncs to disk, then keeps the handle open
+    /// for periodic-synced line-by-line appends.
     pub fn open_with_seed(
         out_root: &Path,
         config_hash: &str,
@@ -183,12 +202,18 @@ impl CheckpointWriter {
             writer.flush()?;
         }
 
+        let _ = file.sync_data();
+
         Ok(Self {
-            file: Mutex::new(file),
+            state: Mutex::new(WriterState {
+                file,
+                pending_since_sync: 0,
+            }),
         })
     }
 
-    /// Appends a single completed job atomically as one JSONL line.
+    /// Appends a single completed job as one JSONL line with its verified destination size,
+    /// syncing data to disk periodically to survive sudden power loss without hurting throughput.
     pub fn record(
         &self,
         key: &str,
@@ -202,10 +227,12 @@ impl CheckpointWriter {
             .unwrap_or(dest)
             .to_string_lossy()
             .replace('\\', "/");
+        let dest_size = fs::metadata(dest).map(|m| m.len()).ok();
 
         let rec = CheckpointRecord::Done(DoneEntry {
             key: key.to_string(),
             dest_rel,
+            dest_size,
             metadata_written,
             hardlinks,
         });
@@ -215,8 +242,31 @@ impl CheckpointWriter {
         };
         line.push('\n');
 
-        if let Ok(mut f) = self.file.lock() {
-            let _ = f.write_all(line.as_bytes());
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.file.write_all(line.as_bytes()).is_ok() {
+                guard.pending_since_sync += 1;
+                if guard.pending_since_sync >= SYNC_EVERY_N_RECORDS {
+                    let _ = guard.file.sync_data();
+                    guard.pending_since_sync = 0;
+                }
+            }
         }
+    }
+
+    /// Explicitly flushes and syncs any pending checkpoint lines to disk.
+    pub fn flush_and_sync(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            let _ = guard.file.flush();
+            if guard.pending_since_sync > 0 {
+                let _ = guard.file.sync_data();
+                guard.pending_since_sync = 0;
+            }
+        }
+    }
+}
+
+impl Drop for CheckpointWriter {
+    fn drop(&mut self) {
+        self.flush_and_sync();
     }
 }

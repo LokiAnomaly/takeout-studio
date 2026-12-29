@@ -33,11 +33,13 @@ async fn scan_takeout(
 #[tauri::command]
 async fn check_preflight(
     app: tauri::AppHandle,
+    source_paths: Option<Vec<String>>,
     output_path: String,
     decisions: Option<ReviewDecisions>,
 ) -> Result<PreflightInfo, String> {
+    let sources = source_paths.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        processor::check_preflight(Some(&app), &output_path, decisions.as_ref())
+        processor::check_preflight(Some(&app), &sources, &output_path, decisions.as_ref())
     })
     .await
     .map_err(|e| format!("Preflight check failed: {}", e))
@@ -115,6 +117,7 @@ fn open_url(url: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(updater::VerifiedUpdateState::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             scan_takeout,

@@ -92,6 +92,7 @@ pub struct PreflightInfo {
     pub available_bytes: u64,
     pub exiftool_available: bool,
     pub checkpoint: Option<CheckpointInfo>,
+    pub overlap_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

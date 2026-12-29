@@ -4,6 +4,7 @@ use crate::matcher::{self, DetailedMatch};
 use crate::processor;
 use crate::scanner;
 use crate::timezone;
+use crate::updater;
 use chrono::{DateTime, Datelike, Timelike};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -387,7 +388,7 @@ fn scans_tgz_and_creates_album_hardlink() {
 }
 
 #[test]
-fn checkpoint_recovers_from_truncated_crash_line_and_detects_config_changes() {
+fn checkpoint_recovers_from_truncated_crash_line_size_mismatch_and_config_changes() {
     use crate::checkpoint::{self, CheckpointWriter};
     use crate::models::ReviewDecisions;
     use std::fs::OpenOptions;
@@ -399,8 +400,10 @@ fn checkpoint_recovers_from_truncated_crash_line_and_detects_config_changes() {
 
     let exported_ok = temp_dir.join("2024/01/IMG_01.jpg");
     let deleted_later = temp_dir.join("2024/01/IMG_02.jpg");
+    let truncated_later = temp_dir.join("2024/01/IMG_03.jpg");
     fs::write(&exported_ok, b"valid").unwrap();
     fs::write(&deleted_later, b"temp").unwrap();
+    fs::write(&truncated_later, b"full-exported-content").unwrap();
 
     let decisions = ReviewDecisions {
         missing_date_rule: "parse_filename".into(),
@@ -422,9 +425,17 @@ fn checkpoint_recovers_from_truncated_crash_line_and_detects_config_changes() {
         let writer = CheckpointWriter::open_with_seed(&temp_dir, &hash, &[]).unwrap();
         writer.record("Takeout/IMG_01.jpg::5", &temp_dir, &exported_ok, true, 1);
         writer.record("Takeout/IMG_02.jpg::4", &temp_dir, &deleted_later, true, 0);
+        writer.record(
+            "Takeout/IMG_03.jpg::21",
+            &temp_dir,
+            &truncated_later,
+            true,
+            0,
+        );
+        writer.flush_and_sync();
     }
 
-    // Simulate a sudden power cut leaving a half-written JSON line + one file deleted
+    // Simulate a sudden power cut: partial JSON line, one deleted file, and one truncated file
     let mut raw = OpenOptions::new()
         .append(true)
         .open(checkpoint::checkpoint_path(&temp_dir))
@@ -432,8 +443,9 @@ fn checkpoint_recovers_from_truncated_crash_line_and_detects_config_changes() {
     raw.write_all(br#"{"type":"done","key":"TRUNCATED"#).unwrap();
     drop(raw);
     fs::remove_file(&deleted_later).unwrap();
+    fs::write(&truncated_later, b"cut").unwrap();
 
-    // Only IMG_01.jpg should survive validation, and config should match
+    // Only IMG_01.jpg should survive validation (IMG_02 missing, IMG_03 size changed)
     let info = checkpoint::inspect_checkpoint(&temp_dir, Some(&decisions)).unwrap();
     assert_eq!(info.completed_count, 1);
     assert!(info.config_matches);
@@ -496,6 +508,135 @@ fn ignores_macos_metadata_artifacts_in_folders_and_zips() {
     assert_eq!(summary.ignored_files, 0);
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn rejects_overlapping_source_and_destination_paths() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "takeout_studio_overlap_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    let src_dir = temp_dir.join("Takeout");
+    let nested_dest = src_dir.join("Restored");
+    let sibling_dest = temp_dir.join("Restored");
+    let zip_file = temp_dir.join("takeout-001.zip");
+
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&sibling_dest).unwrap();
+    fs::write(&zip_file, b"placeholder").unwrap();
+
+    let src_str = src_dir.to_string_lossy().into_owned();
+
+    // Same directory -> blocked
+    assert!(processor::validate_source_dest_overlap(&[src_str.clone()], &src_str).is_err());
+
+    // Destination inside source (even if not yet created on disk) -> blocked
+    assert!(
+        processor::validate_source_dest_overlap(
+            &[src_str.clone()],
+            &nested_dest.to_string_lossy()
+        )
+        .is_err()
+    );
+
+    // Destination is parent of source directory -> blocked
+    assert!(
+        processor::validate_source_dest_overlap(
+            &[src_str.clone()],
+            &temp_dir.to_string_lossy()
+        )
+        .is_err()
+    );
+
+    // Separate sibling directory -> allowed
+    assert!(
+        processor::validate_source_dest_overlap(
+            &[src_str],
+            &sibling_dest.to_string_lossy()
+        )
+        .is_ok()
+    );
+
+    // Archive file source exporting to sibling or parent folder -> allowed
+    assert!(
+        processor::validate_source_dest_overlap(
+            &[zip_file.to_string_lossy().into_owned()],
+            &sibling_dest.to_string_lossy()
+        )
+        .is_ok()
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn rejects_control_chars_in_archive_paths_and_exiftool_args() {
+    assert!(archive::has_unsafe_path_chars(Path::new(
+        "Takeout/bad\nname.jpg"
+    )));
+    assert!(archive::has_unsafe_path_chars(Path::new(
+        "Takeout/bad\rname.jpg"
+    )));
+    assert!(archive::has_unsafe_path_chars(Path::new(
+        "Takeout/bad\0name.jpg"
+    )));
+    assert!(!archive::has_unsafe_path_chars(Path::new(
+        "Takeout/Google Photos/IMG_0001.jpg"
+    )));
+
+    assert!(archive::sanitize_tar_path(Path::new("Takeout/evil\n-flag.jpg")).is_none());
+    assert!(archive::sanitize_tar_path(Path::new("Takeout/evil\rname.jpg")).is_none());
+
+    assert!(processor::validate_exiftool_args(&[
+        "-DateTimeOriginal=2024:01:01 12:00:00".to_string(),
+        "-m".to_string(),
+        "-execute".to_string(),
+    ]));
+    assert!(!processor::validate_exiftool_args(&[
+        "-ImageDescription=ok\n-overwrite_original".to_string(),
+        "-execute".to_string(),
+    ]));
+    assert!(!processor::validate_exiftool_args(&[
+        "path/with\0nul.jpg".to_string(),
+    ]));
+}
+
+#[test]
+fn updater_enforces_trusted_hosts_and_parses_sha256sums() {
+    let ok_gh = reqwest::Url::parse(
+        "https://github.com/nuweshhh/takeout-studio/releases/download/v0.5.3/app.exe",
+    )
+    .unwrap();
+    let ok_obj =
+        reqwest::Url::parse("https://objects.githubusercontent.com/github-production-release/x")
+            .unwrap();
+    let bad_http = reqwest::Url::parse(
+        "http://github.com/nuweshhh/takeout-studio/releases/download/v0.5.3/app.exe",
+    )
+    .unwrap();
+    let bad_host = reqwest::Url::parse("https://evil.example.com/app.exe").unwrap();
+
+    assert!(updater::is_trusted_download_url(&ok_gh));
+    assert!(updater::is_trusted_download_url(&ok_obj));
+    assert!(!updater::is_trusted_download_url(&bad_http));
+    assert!(!updater::is_trusted_download_url(&bad_host));
+
+    let sums = "\
+a3f5c8e90123456789abcdef0123456789abcdef0123456789abcdef01234567  Takeout.Studio_0.5.3_x64-setup.exe
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *Takeout Studio_0.5.3_aarch64.dmg
+";
+
+    assert_eq!(
+        updater::parse_expected_sha256(sums, "Takeout Studio_0.5.3_x64-setup.exe").as_deref(),
+        Some("a3f5c8e90123456789abcdef0123456789abcdef0123456789abcdef01234567")
+    );
+    assert_eq!(
+        updater::parse_expected_sha256(sums, "Takeout Studio_0.5.3_aarch64.dmg").as_deref(),
+        Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    );
+    assert!(updater::parse_expected_sha256(sums, "missing.deb").is_none());
 }
 
 #[cfg(target_os = "macos")]

@@ -130,7 +130,7 @@ export function UpdateModal({ info, onClose }: UpdateModalProps) {
     setInstalling(true);
     setError(null);
     try {
-      await invoke("install_update", { downloadUrl: info.downloadUrl });
+      await invoke("install_update");
       onClose();
     } catch (err) {
       setError(String(err));
@@ -139,10 +139,10 @@ export function UpdateModal({ info, onClose }: UpdateModalProps) {
   };
 
   const downloadingLabel = isMac
-    ? "Downloading DMG..."
+    ? "Verifying & downloading DMG..."
     : isLinux
-    ? "Downloading update..."
-    : "Downloading installer...";
+    ? "Verifying & downloading update..."
+    : "Verifying & downloading installer...";
 
   const actionLabel = isMac || isLinux ? "Download update" : "Update now";
 

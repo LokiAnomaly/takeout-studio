@@ -45,6 +45,14 @@ pub fn is_json_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns true if a path contains CR, LF, or NUL characters that could break
+/// line-delimited tool invocations (such as ExifTool `-@ -`) or OS path APIs.
+pub fn has_unsafe_path_chars(path: &Path) -> bool {
+    path.to_string_lossy()
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\0'))
+}
+
 #[derive(Debug, Clone)]
 pub enum EntrySource {
     Disk(PathBuf),
@@ -378,8 +386,12 @@ pub fn is_tgz_file(path: &Path) -> bool {
     lower.ends_with(".tgz") || lower.ends_with(".tar.gz")
 }
 
-/// Guards against Tar Slip (`..`, absolute roots, Windows prefixes) identically to `zip::enclosed_name`.
+/// Guards against Tar Slip (`..`, absolute roots, Windows prefixes) and control characters
+/// (`\r`, `\n`, `\0`) identically to `zip::enclosed_name` + boundary hardening.
 pub fn sanitize_tar_path(raw: &Path) -> Option<PathBuf> {
+    if has_unsafe_path_chars(raw) {
+        return None;
+    }
     let mut clean = PathBuf::new();
     for comp in raw.components() {
         match comp {
@@ -541,7 +553,10 @@ pub fn collect_sources(
                 }
                 let full_path = entry.path();
                 let rel = full_path.strip_prefix(path).unwrap_or(&full_path);
-                if is_macos_metadata_artifact(rel) {
+                if has_unsafe_path_chars(&full_path)
+                    || has_unsafe_path_chars(rel)
+                    || is_macos_metadata_artifact(rel)
+                {
                     continue;
                 }
                 let logical_path = normalize_logical_path(rel, root_name);
@@ -569,15 +584,18 @@ pub fn collect_sources(
                 if zf.is_dir() {
                     continue;
                 }
+                let entry_name = zf.name().to_string();
+                if entry_name.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+                    continue;
+                }
                 let safe_rel = match zf.enclosed_name() {
                     Some(p) => p,
                     None => continue,
                 };
-                if is_macos_metadata_artifact(&safe_rel) {
+                if has_unsafe_path_chars(&safe_rel) || is_macos_metadata_artifact(&safe_rel) {
                     continue;
                 }
                 let logical_path = normalize_logical_path(&safe_rel, None);
-                let entry_name = zf.name().to_string();
                 let size = zf.size();
                 entries.push(ArchiveEntry {
                     logical_path,
