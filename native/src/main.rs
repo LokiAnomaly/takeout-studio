@@ -50,19 +50,21 @@ fn setup_exiftool() -> std::io::Result<()> {
 
 fn decisions(app: &App) -> models::ReviewDecisions {
     let pick = |i: i32, v: &[&str]| v[(i.max(0) as usize).min(v.len() - 1)].to_string();
-    serde_json::from_value(serde_json::json!({
-        "missing_date_rule": pick(app.get_missing_rule(), &["parse_filename", "use_folder_year", "skip"]),
-        "duplicate_rule": pick(app.get_duplicate_rule(), &["keep_first", "keep_all"]),
-        "ambiguous_rule": pick(app.get_ambiguous_rule(), &["skip", "use_first_match"]),
-        "output_mode": pick(app.get_output_mode(), &["preserve", "year_month", "flat"]),
-        "album_mode": pick(app.get_album_mode(), &["keep_separate", "hardlink", "merge", "skip_albums"]),
-        "skip_trash": app.get_skip_trash(),
-        "write_favorites": app.get_favorites(),
-        "write_people_tags": app.get_people(),
-        "fix_wrong_extensions": app.get_fix_extensions(),
-        "skip_corrupted": app.get_skip_corrupted(),
-    }))
-    .expect("field names match ReviewDecisions")
+    // A struct literal, so a wrong or missing field fails the build instead of crashing.
+    models::ReviewDecisions {
+        missing_date_rule: pick(app.get_missing_rule(), &["parse_filename", "use_folder_year", "skip"]),
+        duplicate_rule: pick(app.get_duplicate_rule(), &["keep_first", "keep_all"]),
+        ambiguous_rule: pick(app.get_ambiguous_rule(), &["skip", "use_first_match"]),
+        output_mode: pick(app.get_output_mode(), &["preserve", "year_month", "flat"]),
+        album_mode: pick(app.get_album_mode(), &["keep_separate", "hardlink", "merge", "skip_albums"]),
+        skip_trash: app.get_skip_trash(),
+        write_favorites: app.get_favorites(),
+        write_people_tags: app.get_people(),
+        fix_wrong_extensions: app.get_fix_extensions(),
+        skip_corrupted: app.get_skip_corrupted(),
+        suspicious_date_rule: "keep_as_is".into(),
+        timezone_mode: "gps_then_local".into(),
+    }
 }
 
 fn main() -> Result<(), slint::PlatformError> {
