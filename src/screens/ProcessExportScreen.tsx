@@ -1,203 +1,245 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import {
-  FolderOutput,
-  FolderTree,
-  HardDrive,
   Play,
   Square,
   CheckCircle2,
   AlertTriangle,
-  Loader2,
-  ShieldCheck,
+  AlertCircle,
   ArrowRight,
-  Gauge,
-  Clock,
-  History,
   RotateCcw,
+  RefreshCw,
+  FolderOpen,
 } from "lucide-react";
 import {
   useWorkspaceStore,
-  ProcessReport,
-  OutputMode,
-  AlbumMode,
+  areSourcesStale,
+  getResolvedSources,
+  toDecisionsPayload,
+  type PreflightInfo,
+  type OutputMode,
+  type AlbumMode,
 } from "../store/useWorkspaceStore";
+import {
+  PageFrame,
+  Panel,
+  Button,
+  RadioGroup,
+  Banner,
+  PathText,
+  ProgressBar,
+  StatRow,
+} from "../components/ui";
+import {
+  basename,
+  formatBytes,
+  formatEta,
+  hardlinkDesc,
+  hasSourceFileInDestination,
+  isMac,
+} from "../utils/format";
 
-const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
-const hardlinkDesc = /Macintosh|Mac OS X/i.test(ua)
-  ? "Export once to timeline & APFS-hardlink into Albums/<Name>."
-  : /Windows/i.test(ua)
-  ? "Export once to timeline & NTFS-hardlink into Albums/<Name>."
-  : "Export once to timeline & hardlink into Albums/<Name>.";
+type ResumeChoice = "resume" | "fresh";
 
-interface CheckpointInfo {
-  completedCount: number;
-  configMatches: boolean;
-  createdUnix: number;
-}
+const modKey = isMac ? "⌘" : "Ctrl+";
 
-interface PreflightInfo {
-  availableBytes: number;
-  exiftoolAvailable: boolean;
-  checkpoint: CheckpointInfo | null;
-  overlapError: string | null;
-}
+const OUTPUT_MODE_LABELS: Record<OutputMode, string> = {
+  preserve: "Preserve Takeout folders",
+  year_month: "YYYY/MM",
+  flat: "Flat export",
+};
 
-interface ProcessProgress {
-  current: number;
-  total: number;
-  bytesProcessed: number;
-  totalBytes: number;
-  percent: number;
-  currentFile: string;
-  stage: string;
-  filesPerSec: number;
-  mbPerSec: number;
-  etaSeconds: number | null;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
-}
-
-function formatEta(seconds: number): string {
-  if (seconds <= 0) return "< 1s";
-  const hrs = Math.floor(seconds / 3600);
-  const mins = Math.floor((seconds % 3600) / 60);
-  const secs = seconds % 60;
-  if (hrs > 0) return `${hrs}h ${mins}m`;
-  if (mins > 0) return `${mins}m ${secs}s`;
-  return `${secs}s`;
-}
+const ALBUM_MODE_LABELS: Record<AlbumMode, string> = {
+  keep_separate: "Keep albums separate",
+  hardlink: "Link albums (0 extra space)",
+  merge: "Merge into timeline",
+  skip_albums: "Skip album folders",
+};
 
 export function ProcessExportScreen() {
-  const {
-    scanSummary,
-    setScanSummary,
-    decisions,
-    updateDecisions,
-    outputPath,
-    setOutputPath,
-    isProcessing,
-    setIsProcessing,
-    processReport,
-    setProcessReport,
-    setActiveNav,
-  } = useWorkspaceStore();
+  const scanSummary = useWorkspaceStore((s) => s.scanSummary);
+  const selectedPaths = useWorkspaceStore((s) => s.selectedPaths);
+  const decisions = useWorkspaceStore((s) => s.decisions);
+  const updateDecisions = useWorkspaceStore((s) => s.updateDecisions);
+  const outputPath = useWorkspaceStore((s) => s.outputPath);
+  const setOutputPath = useWorkspaceStore((s) => s.setOutputPath);
+  const isScanning = useWorkspaceStore((s) => s.isScanning);
+  const isProcessing = useWorkspaceStore((s) => s.isProcessing);
+  const isCancelling = useWorkspaceStore((s) => s.isCancelling);
+  const progress = useWorkspaceStore((s) => s.progress);
+  const exportError = useWorkspaceStore((s) => s.exportError);
+  const setExportError = useWorkspaceStore((s) => s.setExportError);
+  const resumeFromCheckpoint = useWorkspaceStore((s) => s.resumeFromCheckpoint);
+  const setResumeFromCheckpoint = useWorkspaceStore(
+    (s) => s.setResumeFromCheckpoint
+  );
+  const processReport = useWorkspaceStore((s) => s.processReport);
+  const setProcessReport = useWorkspaceStore((s) => s.setProcessReport);
+  const lastExportParams = useWorkspaceStore((s) => s.lastExportParams);
+  const runExport = useWorkspaceStore((s) => s.runExport);
+  const cancelExport = useWorkspaceStore((s) => s.cancelExport);
+  const resetSession = useWorkspaceStore((s) => s.resetSession);
+  const setActiveNav = useWorkspaceStore((s) => s.setActiveNav);
 
   const [preflight, setPreflight] = useState<PreflightInfo | null>(null);
-  const [resumeFromCheckpoint, setResumeFromCheckpoint] = useState(true);
-  const [progress, setProgress] = useState<ProcessProgress | null>(null);
-  const [isCancelling, setIsCancelling] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [showAlbumOptions, setShowAlbumOptions] = useState(false);
 
-  const decisionsPayload = {
-    missingDateRule: decisions.missingDateRule,
-    duplicateRule: decisions.duplicateRule,
-    ambiguousRule: decisions.ambiguousRule,
-    skipTrash: decisions.skipTrash,
-    writeFavorites: decisions.writeFavorites,
-    writePeopleTags: decisions.writePeopleTags,
-    outputMode: decisions.outputMode,
-    albumMode: decisions.albumMode,
-    fixWrongExtensions: decisions.fixWrongExtensions,
-    skipCorrupted: decisions.skipCorrupted,
-    suspiciousDateRule: decisions.suspiciousDateRule,
-    timezoneMode: decisions.timezoneMode,
-  };
+  const isBusy = isScanning || isProcessing;
+  const sourcesStale = areSourcesStale(selectedPaths, scanSummary);
 
-  const resolvedSources = scanSummary
-    ? scanSummary.sourcePaths && scanSummary.sourcePaths.length > 0
-      ? scanSummary.sourcePaths
-      : [scanSummary.sourcePath]
-    : [];
+  const resolvedSources = useMemo(
+    () => getResolvedSources(scanSummary),
+    [scanSummary]
+  );
 
-  useEffect(() => {
-    const unlistenPromise = listen<ProcessProgress>("process-progress", (e) => {
-      setProgress(e.payload);
-    });
-    return () => {
-      unlistenPromise.then((fn) => fn());
-    };
-  }, []);
+  const decisionsPayload = useMemo(
+    () => toDecisionsPayload(decisions),
+    [
+      decisions.outputMode,
+      decisions.albumMode,
+      decisions.timezoneMode,
+      decisions.duplicateRule,
+      decisions.missingDateRule,
+      decisions.ambiguousRule,
+      decisions.suspiciousDateRule,
+      decisions.skipTrash,
+      decisions.skipCorrupted,
+      decisions.fixWrongExtensions,
+      decisions.writeFavorites,
+      decisions.writePeopleTags,
+    ]
+  );
 
   useEffect(() => {
-    if (!outputPath || isProcessing) {
+    if (!outputPath || isProcessing || !scanSummary || sourcesStale) {
       if (!outputPath) setPreflight(null);
       return;
     }
+
+    let cancelled = false;
     invoke<PreflightInfo>("check_preflight", {
       sourcePaths: resolvedSources,
       outputPath,
       decisions: decisionsPayload,
     })
       .then((info) => {
+        if (cancelled) return;
         setPreflight(info);
         if (info.checkpoint) {
           setResumeFromCheckpoint(info.checkpoint.configMatches);
         }
       })
-      .catch(() => setPreflight(null));
+      .catch(() => {
+        if (!cancelled) setPreflight(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [
     scanSummary,
+    sourcesStale,
+    resolvedSources,
     outputPath,
     isProcessing,
     processReport,
-    decisions.outputMode,
-    decisions.albumMode,
-    decisions.timezoneMode,
-    decisions.duplicateRule,
-    decisions.missingDateRule,
-    decisions.ambiguousRule,
-    decisions.suspiciousDateRule,
-    decisions.skipTrash,
-    decisions.skipCorrupted,
-    decisions.fixWrongExtensions,
-    decisions.writeFavorites,
-    decisions.writePeopleTags,
+    decisionsPayload,
+    setResumeFromCheckpoint,
   ]);
 
-  if (!scanSummary || !decisions.approved) {
+  if (sourcesStale && !isProcessing) {
     return (
-      <div className="m-auto max-w-md text-center space-y-4">
-        <div className="w-12 h-12 rounded-2xl liquid-glass mx-auto flex items-center justify-center">
-          <ShieldCheck className="w-5 h-5 text-[var(--text-primary)]" />
+      <PageFrame
+        title="Export"
+        subtitle="Choose a destination folder and layout, then export your restored library."
+      >
+        <div className="max-w-[460px] mx-auto my-12 text-center space-y-4">
+          <AlertTriangle
+            className="w-6 h-6 mx-auto text-[var(--warning)]"
+            strokeWidth={1.5}
+          />
+          <div className="ts-section">Sources changed. Analyze again</div>
+          <p className="ts-body text-[var(--text-secondary)]">
+            Your selected Takeout sources changed after the last scan. Analyze
+            them again and confirm your review rules before exporting.
+          </p>
+          <Button variant="primary" onClick={() => setActiveNav("import")}>
+            Go to Sources
+          </Button>
         </div>
-        <h1 className="text-xl font-semibold tracking-tight">
-          Review required before processing
-        </h1>
-        <p className="text-sm text-[var(--text-secondary)]">
-          Complete your archive scan and approve your resolution rules in Stage
-          3 before exporting files.
-        </p>
-        <button
-          onClick={() => setActiveNav(scanSummary ? "review" : "import")}
-          className="px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer"
-        >
-          {scanSummary ? "Go to Review" : "Go to Import & Analyze"}
-        </button>
-      </div>
+      </PageFrame>
+    );
+  }
+
+  if ((!scanSummary || !decisions.approved) && !isProcessing) {
+    return (
+      <PageFrame
+        title="Export"
+        subtitle="Choose a destination folder and layout, then export your restored library."
+      >
+        <div className="max-w-[460px] mx-auto my-12 text-center space-y-4">
+          <AlertTriangle
+            className="w-6 h-6 mx-auto text-[var(--text-muted)]"
+            strokeWidth={1.5}
+          />
+          <div className="ts-section">Review required before exporting</div>
+          <p className="ts-body text-[var(--text-secondary)]">
+            {scanSummary
+              ? "Confirm your findings and rules in Review to unlock Export."
+              : "Add and analyze your Takeout sources first."}
+          </p>
+          <Button
+            variant="primary"
+            onClick={() => setActiveNav(scanSummary ? "review" : "import")}
+          >
+            {scanSummary ? "Go to Review" : "Go to Sources"}
+          </Button>
+        </div>
+      </PageFrame>
     );
   }
 
   const activeCheckpoint = preflight?.checkpoint ?? null;
   const overlapError = preflight?.overlapError ?? null;
-  const willResume = Boolean(activeCheckpoint && resumeFromCheckpoint && !overlapError);
+  const archiveFolderWarning =
+    !overlapError && hasSourceFileInDestination(resolvedSources, outputPath);
+
+  const willResume = Boolean(
+    activeCheckpoint && resumeFromCheckpoint && !overlapError
+  );
 
   const hasEnoughSpace =
     preflight !== null &&
+    scanSummary !== null &&
     (preflight.availableBytes >= scanSummary.totalBytes || willResume);
 
   const canStart =
-    Boolean(outputPath) && hasEnoughSpace && !overlapError && !isProcessing;
+    Boolean(outputPath) &&
+    hasEnoughSpace &&
+    !overlapError &&
+    !isBusy &&
+    !sourcesStale;
+
+  const hasErrors = Boolean(
+    processReport && !processReport.cancelled && processReport.errors.length > 0
+  );
+  const canRetryFailed = Boolean(
+    hasErrors &&
+      activeCheckpoint?.configMatches &&
+      !overlapError &&
+      !isBusy &&
+      !sourcesStale
+  );
+
+  const destFolderName = outputPath ? basename(outputPath) : "";
+  const totalMedia = scanSummary
+    ? scanSummary.photosFound + scanSummary.videosFound
+    : 0;
 
   async function handlePickOutput() {
-    setError(null);
+    if (isBusy) return;
+    setExportError(null);
     const chosen = await open({
       directory: true,
       multiple: false,
@@ -205,523 +247,519 @@ export function ProcessExportScreen() {
     });
     if (typeof chosen === "string") {
       setOutputPath(chosen);
-      setProcessReport(null);
     }
   }
 
   async function handleStartExport() {
     if (!scanSummary || !canStart) return;
-    setError(null);
-    setProgress(null);
-    setProcessReport(null);
-    setIsCancelling(false);
-    setIsProcessing(true);
-
-    try {
-      const report = await invoke<ProcessReport>("start_export", {
-        sourcePaths: resolvedSources,
-        outputPath,
-        decisions: decisionsPayload,
-        resume: willResume,
-      });
-      setProcessReport(report);
-    } catch (err) {
-      setError(typeof err === "string" ? err : "Export failed.");
-    } finally {
-      setIsProcessing(false);
-      setIsCancelling(false);
-    }
+    await runExport(willResume);
   }
 
-  async function handleCancelExport() {
-    if (!isProcessing || isCancelling) return;
-    setIsCancelling(true);
-    try {
-      await invoke("cancel_export");
-    } catch {
-      // ignore
-    }
+  async function handleRetryFailed() {
+    if (!canRetryFailed) return;
+    await runExport(true, lastExportParams ?? undefined);
   }
 
-  function handleStartNewArchive() {
-    setScanSummary(null);
-    setProcessReport(null);
-    setOutputPath("");
-    setProgress(null);
-    updateDecisions({ approved: false });
-    setActiveNav("import");
+  const settingsSummary = `${OUTPUT_MODE_LABELS[decisions.outputMode]} · ${
+    scanSummary && scanSummary.albumsFound === 0 && !showAlbumOptions
+      ? "No albums"
+      : ALBUM_MODE_LABELS[decisions.albumMode]
+  } · ${destFolderName || outputPath}`;
+
+  if (isProcessing) {
+    const isPreparing = !progress || progress.totalBytes === 0;
+    const pct = progress
+      ? Math.min(100, Math.max(0, Math.round(progress.percent)))
+      : 0;
+
+    return (
+      <PageFrame
+        title="Export"
+        subtitle="Writing your restored library to the destination folder. Originals are untouched."
+        actionBarLeft={
+          isCancelling
+            ? "Stopping safely… checkpoint is preserved so you can resume later."
+            : "Checkpoint is saved continuously. You can pause and resume at any time."
+        }
+        actionBarRight={
+          <Button
+            variant="danger"
+            size="lg"
+            disabled={isCancelling}
+            onClick={cancelExport}
+          >
+            <Square className="w-3.5 h-3.5 fill-current" strokeWidth={1.5} />
+            <span>{isCancelling ? "Stopping safely…" : "Cancel"}</span>
+          </Button>
+        }
+      >
+        <div className="max-w-[760px] space-y-6" aria-live="polite">
+          <div className="flex items-end justify-between gap-4">
+            <div className="min-w-0">
+              <div className="ts-caption text-[var(--text-muted)]">
+                Current stage
+              </div>
+              <h2 className="ts-section text-[var(--text-primary)] mt-0.5 truncate">
+                {isCancelling
+                  ? "Stopping safely…"
+                  : progress?.stage || "Preparing export…"}
+              </h2>
+            </div>
+
+            {!isPreparing && (
+              <div className="text-right shrink-0">
+                <div className="ts-hero text-[var(--text-primary)]">{pct}%</div>
+                <div className="ts-caption text-[var(--text-muted)]">
+                  of estimated work
+                </div>
+              </div>
+            )}
+          </div>
+
+          <ProgressBar
+            indeterminate={isPreparing}
+            value={pct}
+            label={progress?.stage || "Export progress"}
+          />
+
+          {isPreparing ? (
+            <Panel>
+              <div className="ts-caption text-[var(--text-muted)]">Status</div>
+              <div className="ts-body text-[var(--text-primary)] mt-1">
+                {progress?.currentFile ||
+                  "Indexing sources and checking duplicates…"}
+              </div>
+            </Panel>
+          ) : (
+            <>
+              <StatRow
+                className="lg:grid-cols-4"
+                items={[
+                  {
+                    label: "Files",
+                    value: `${progress.current.toLocaleString()} of ${progress.total.toLocaleString()}`,
+                  },
+                  {
+                    label: "Data",
+                    value: `${formatBytes(
+                      progress.bytesProcessed
+                    )} / ${formatBytes(progress.totalBytes)}`,
+                  },
+                  {
+                    label: "Speed",
+                    value:
+                      progress.mbPerSec > 0
+                        ? `${progress.mbPerSec.toFixed(1)} MB/s`
+                        : "—",
+                    note:
+                      progress.filesPerSec > 0
+                        ? `${progress.filesPerSec.toFixed(1)} files/s`
+                        : undefined,
+                  },
+                  {
+                    label: "Time left",
+                    value:
+                      progress.etaSeconds !== null
+                        ? formatEta(progress.etaSeconds)
+                        : "Estimating…",
+                  },
+                ]}
+              />
+
+              <Panel className="space-y-1">
+                <div className="ts-caption text-[var(--text-muted)]">
+                  Current file
+                </div>
+                <div
+                  className="font-mono ts-caption text-[var(--text-secondary)] truncate select-text"
+                  title={progress.currentFile}
+                >
+                  {progress.currentFile || "—"}
+                </div>
+              </Panel>
+            </>
+          )}
+
+          <div className="ts-caption text-[var(--text-muted)] truncate">
+            Settings: {settingsSummary}
+          </div>
+        </div>
+      </PageFrame>
+    );
   }
 
-  const pct = progress
-    ? Math.min(100, Math.max(0, Math.round(progress.percent)))
-    : 0;
-
-  const footerHint = isCancelling
-    ? "Stopping ExifTool workers safely and saving checkpoint..."
-    : isProcessing
-    ? "Export in progress. Checkpoint is saved live so you can cancel and resume anytime."
-    : processReport?.cancelled
-    ? "Export paused. Checkpoint saved in destination folder — resume or start a new archive."
-    : processReport
-    ? "Export complete. Open Reports to inspect the full verification summary."
-    : !outputPath
-    ? "Select a destination folder above to run disk-space and engine checks."
+  const blockingReason = !outputPath
+    ? "Choose a destination folder to continue."
     : overlapError
     ? overlapError
+    : !preflight
+    ? "Checking destination folder…"
     : !hasEnoughSpace
-    ? "Not enough free disk space on the selected drive."
+    ? `Not enough free disk space (${formatBytes(
+        preflight.availableBytes
+      )} available, ${formatBytes(scanSummary?.totalBytes ?? 0)} needed).`
     : willResume && activeCheckpoint
-    ? `Ready to resume — ${activeCheckpoint.completedCount.toLocaleString()} previously exported file(s) will be skipped.`
-    : "Pre-flight checks passed. Ready to export your library.";
+    ? `Resuming from checkpoint (${activeCheckpoint.completedCount.toLocaleString()} completed files skipped).`
+    : `Export ${totalMedia.toLocaleString()} files to ${destFolderName}.`;
+
+  const actionBarRight = processReport?.cancelled ? (
+    <>
+      <Button variant="ghost" disabled={isBusy} onClick={resetSession}>
+        <RotateCcw className="w-4 h-4" strokeWidth={1.5} />
+        <span>Start new archive</span>
+      </Button>
+      <Button
+        variant="secondary"
+        disabled={isBusy}
+        onClick={() => setProcessReport(null)}
+      >
+        <span>Change settings</span>
+      </Button>
+      <Button
+        variant="primary"
+        size="lg"
+        data-primary-action="true"
+        title={`Resume export (${modKey}Enter)`}
+        disabled={!canStart}
+        onClick={() => runExport(true)}
+      >
+        <Play className="w-4 h-4" strokeWidth={1.5} />
+        <span>Resume export</span>
+      </Button>
+    </>
+  ) : processReport ? (
+    <>
+      {hasErrors && (
+        <Button
+          variant="secondary"
+          disabled={!canRetryFailed}
+          title={
+            canRetryFailed
+              ? "Retry failed files using the saved checkpoint"
+              : "Requires a matching checkpoint in the destination folder"
+          }
+          onClick={handleRetryFailed}
+        >
+          <RefreshCw className="w-4 h-4" strokeWidth={1.5} />
+          <span>Retry failed files</span>
+        </Button>
+      )}
+      <Button
+        variant="primary"
+        size="lg"
+        data-primary-action="true"
+        title={`View summary (${modKey}Enter)`}
+        onClick={() => setActiveNav("reports")}
+      >
+        <span>View summary</span>
+        <ArrowRight className="w-4 h-4" strokeWidth={1.5} />
+      </Button>
+    </>
+  ) : (
+    <Button
+      variant="primary"
+      size="lg"
+      data-primary-action="true"
+      title={`${willResume ? "Resume export" : "Start export"} (${modKey}Enter)`}
+      disabled={!canStart}
+      onClick={handleStartExport}
+    >
+      <Play className="w-4 h-4" strokeWidth={1.5} />
+      <span>
+        {willResume
+          ? "Resume export"
+          : destFolderName
+          ? `Export to ${destFolderName}`
+          : "Export"}
+      </span>
+    </Button>
+  );
+
+  const hasZeroAlbums = Boolean(scanSummary && scanSummary.albumsFound === 0);
 
   return (
-    <div className="w-full flex-1 flex flex-col justify-between gap-6">
-      <div className="space-y-5">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">
-            Process & Export
-          </h1>
-          <p className="text-sm text-[var(--text-secondary)] mt-1">
-            Choose a destination folder and layout, verify disk space, and
-            export your restored library. Your source archives stay read-only.
-          </p>
-        </div>
+    <PageFrame
+      title="Export"
+      subtitle="Choose where and how to write your restored photo library. Source files stay read-only."
+      actionBarLeft={
+        processReport?.cancelled
+          ? "Paused. Your checkpoint is saved in the destination folder."
+          : processReport
+          ? hasErrors
+            ? `Finished with ${processReport.errors.length} ${
+                processReport.errors.length === 1 ? "error" : "errors"
+              }.`
+            : "Completed. Open Done to view the full summary."
+          : blockingReason
+      }
+      actionBarRight={actionBarRight}
+    >
+      <div className="max-w-[760px] space-y-6">
+        {exportError && (
+          <Banner tone="danger" title="Export failed">
+            <span className="font-mono ts-caption break-all">
+              {exportError}
+            </span>
+          </Banner>
+        )}
 
-        {/* Destination Picker */}
-        <div className="liquid-glass rounded-2xl p-5 space-y-4">
-          <div className="flex items-center gap-2 text-sm font-semibold">
-            <FolderOutput className="w-4 h-4 text-[var(--text-secondary)]" />
-            <span>Output destination</span>
-          </div>
+        {processReport?.cancelled && (
+          <Banner tone="warning" title="Paused">
+            {processReport.exportedCount.toLocaleString()} files were exported
+            before pausing. Your progress is saved in a checkpoint so you can
+            resume anytime.
+          </Banner>
+        )}
 
-          <div className="flex items-center gap-3">
-            <div className="flex-1 matte-surface rounded-xl px-3.5 py-2.5 text-sm truncate text-[var(--text-secondary)]">
-              {outputPath || "No destination folder selected..."}
-            </div>
-            <button
+        {processReport && !processReport.cancelled && (
+          <Banner
+            tone={hasErrors ? "warning" : "success"}
+            title={
+              hasErrors
+                ? `Finished with ${processReport.errors.length} ${
+                    processReport.errors.length === 1 ? "error" : "errors"
+                  }`
+                : "Completed"
+            }
+          >
+            {(
+              processReport.exportedCount + (processReport.resumedCount ?? 0)
+            ).toLocaleString()}{" "}
+            files are in your library. Change any setting below to start a new
+            export, or open Done for details.
+          </Banner>
+        )}
+
+        {/* 1. Destination */}
+        <section className="space-y-3">
+          <h2 className="ts-section">Destination folder</h2>
+
+          <div className="flex items-center gap-2">
+            <PathText
+              path={outputPath}
+              placeholder="No destination folder selected"
+              maxLength={72}
+              className="flex-1"
+            />
+            <Button
+              variant="secondary"
+              disabled={isBusy}
               onClick={handlePickOutput}
-              disabled={isProcessing}
-              className="px-4 py-2.5 rounded-xl text-sm font-medium matte-surface hover:bg-[var(--surface-glass-hover)] cursor-pointer disabled:opacity-50"
             >
-              Choose folder
-            </button>
+              <FolderOpen className="w-4 h-4" strokeWidth={1.5} />
+              <span>Choose folder</span>
+            </Button>
           </div>
 
-          {overlapError && (
-            <div className="matte-surface rounded-xl p-3.5 border border-red-400/40 text-xs text-red-400 flex items-start gap-2.5">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{overlapError}</span>
-            </div>
+          {overlapError && <Banner tone="danger">{overlapError}</Banner>}
+
+          {archiveFolderWarning && (
+            <Banner tone="warning">
+              This folder also holds your Takeout archives. A separate, empty
+              folder is easier to manage.
+            </Banner>
           )}
 
-          {preflight && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-              <div className="matte-surface rounded-xl p-3.5 flex items-center justify-between text-xs">
-                <div className="flex items-center gap-2">
-                  <HardDrive className="w-4 h-4 text-[var(--text-secondary)]" />
-                  <div>
-                    <div className="font-semibold">Destination disk space</div>
-                    <div className="text-[var(--text-muted)]">
-                      Archive: {formatBytes(scanSummary.totalBytes)} ·
-                      Available: {formatBytes(preflight.availableBytes)}
-                    </div>
-                  </div>
-                </div>
+          {preflight && scanSummary && (
+            <div className="space-y-1.5 pt-1">
+              <div className="flex items-center gap-2 ts-caption">
                 {hasEnoughSpace ? (
-                  <CheckCircle2 className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                  <CheckCircle2
+                    className="w-4 h-4 text-[var(--success)] shrink-0"
+                    strokeWidth={1.5}
+                  />
                 ) : (
-                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                  <AlertCircle
+                    className="w-4 h-4 text-[var(--danger)] shrink-0"
+                    strokeWidth={1.5}
+                  />
                 )}
-              </div>
-
-              <div className="matte-surface rounded-xl p-3.5 flex items-center justify-between text-xs">
-                <div>
-                  <div className="font-semibold">ExifTool metadata engine</div>
-                  <div className="text-[var(--text-muted)]">
-                    {preflight.exiftoolAvailable
-                      ? "Detected — parallel workers ready for EXIF, GPS & video tags"
-                      : "Not found — files will copy without EXIF writes"}
-                  </div>
-                </div>
-                {preflight.exiftoolAvailable ? (
-                  <CheckCircle2 className="w-4 h-4 text-[var(--accent)] shrink-0" />
-                ) : (
-                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* Crash-Resume Checkpoint Banner */}
-          {activeCheckpoint && !overlapError && !isProcessing && (
-            <div className="matte-surface rounded-xl p-4 border border-[var(--accent)]/40 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <History className="w-4 h-4 text-[var(--accent)] shrink-0" />
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold">
-                      Interrupted export checkpoint found (
-                      {activeCheckpoint.completedCount.toLocaleString()} verified{" "}
-                      {activeCheckpoint.completedCount === 1 ? "file" : "files"}
-                      )
-                    </div>
-                    <div className="text-xs text-[var(--text-muted)] mt-0.5">
-                      {activeCheckpoint.configMatches
-                        ? "Settings match the previous run. Resume to skip already-exported files."
-                        : "Export layout, timezone, or rules changed since the previous run. Starting fresh is recommended."}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    onClick={() => setResumeFromCheckpoint(true)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors ${
-                      resumeFromCheckpoint
-                        ? "bg-[var(--accent-soft)] border-[var(--accent)]"
-                        : "matte-surface hover:bg-[var(--surface-glass-hover)]"
-                    }`}
-                  >
-                    Resume export
-                  </button>
-                  <button
-                    onClick={() => setResumeFromCheckpoint(false)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors ${
-                      !resumeFromCheckpoint
-                        ? "bg-[var(--accent-soft)] border-[var(--accent)]"
-                        : "matte-surface hover:bg-[var(--surface-glass-hover)]"
-                    }`}
-                  >
-                    Start fresh
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {error && (
-            <div className="text-xs text-red-400 flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>{error}</span>
-            </div>
-          )}
-        </div>
-
-        {/* Output Library Organization */}
-        <div className="liquid-glass rounded-2xl p-5 space-y-4">
-          <div className="flex items-center gap-2 text-sm font-semibold">
-            <FolderTree className="w-4 h-4 text-[var(--text-secondary)]" />
-            <span>Output library organization</span>
-          </div>
-
-          <div className="space-y-3">
-            <div>
-              <div className="text-xs font-medium text-[var(--text-muted)] mb-2">
-                Folder structure
-              </div>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                {(
-                  [
-                    {
-                      id: "preserve",
-                      title: "Preserve Takeout folders",
-                      desc: "Keep the original Google Takeout folder structure intact.",
-                    },
-                    {
-                      id: "year_month",
-                      title: "Organize by YYYY/MM",
-                      desc: "Sort chronologically into Year/Month folders + Unknown Date/.",
-                    },
-                    {
-                      id: "flat",
-                      title: "Flat export",
-                      desc: "Place all media in one folder with safe collision renaming.",
-                    },
-                  ] as { id: OutputMode; title: string; desc: string }[]
-                ).map((opt) => {
-                  const active = decisions.outputMode === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      disabled={isProcessing}
-                      onClick={() => updateDecisions({ outputMode: opt.id })}
-                      className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer disabled:opacity-50 ${
-                        active
-                          ? "bg-[var(--accent-soft)] border-[var(--accent)]"
-                          : "matte-surface hover:bg-[var(--surface-glass-hover)]"
-                      }`}
-                    >
-                      <div className="text-xs font-semibold">{opt.title}</div>
-                      <div className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
-                        {opt.desc}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div>
-              <div className="text-xs font-medium text-[var(--text-muted)] mb-2">
-                Album handling
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                {(
-                  [
-                    {
-                      id: "keep_separate",
-                      title: "Keep albums separate",
-                      desc: "Store album items in Albums/<Name> (or original folder).",
-                    },
-                    {
-                      id: "hardlink",
-                      title: "Link albums (0 extra space)",
-                      desc: hardlinkDesc,
-                    },
-                    {
-                      id: "merge",
-                      title: "Merge into timeline",
-                      desc: "Sort album photos into YYYY/MM or flat output with everything else.",
-                    },
-                    {
-                      id: "skip_albums",
-                      title: "Skip album folders",
-                      desc: "Export only main timeline folders and omit album copies.",
-                    },
-                  ] as { id: AlbumMode; title: string; desc: string }[]
-                ).map((opt) => {
-                  const active = decisions.albumMode === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      disabled={isProcessing}
-                      onClick={() => updateDecisions({ albumMode: opt.id })}
-                      className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer disabled:opacity-50 ${
-                        active
-                          ? "bg-[var(--accent-soft)] border-[var(--accent)]"
-                          : "matte-surface hover:bg-[var(--surface-glass-hover)]"
-                      }`}
-                    >
-                      <div className="text-xs font-semibold">{opt.title}</div>
-                      <div className="text-xs text-[var(--text-muted)] mt-1 leading-relaxed">
-                        {opt.desc}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Live Progress */}
-        {isProcessing && progress && (
-          <div className="liquid-glass rounded-2xl p-5 space-y-4">
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2 text-sm font-semibold">
-                <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)] shrink-0" />
-                <span>
-                  {isCancelling ? "Stopping workers..." : progress.stage}
+                <span className="text-[var(--text-secondary)]">
+                  Disk space: {formatBytes(preflight.availableBytes)} available
+                  · {formatBytes(scanSummary.totalBytes)} total content size
                 </span>
               </div>
-              <span className="text-sm font-semibold tabular-nums">
-                {pct}%
-              </span>
-            </div>
 
-            <div className="w-full h-2.5 rounded-full bg-[var(--border-hairline)] overflow-hidden">
-              <div
-                className="h-full bg-[var(--accent)] transition-all duration-200"
-                style={{ width: `${pct}%` }}
-              />
-            </div>
+              <div className="flex items-center gap-2 ts-caption">
+                {preflight.exiftoolAvailable ? (
+                  <CheckCircle2
+                    className="w-4 h-4 text-[var(--success)] shrink-0"
+                    strokeWidth={1.5}
+                  />
+                ) : (
+                  <AlertTriangle
+                    className="w-4 h-4 text-[var(--warning)] shrink-0"
+                    strokeWidth={1.5}
+                  />
+                )}
+                <span
+                  className={
+                    preflight.exiftoolAvailable
+                      ? "text-[var(--text-secondary)]"
+                      : "text-[var(--warning)]"
+                  }
+                >
+                  {preflight.exiftoolAvailable
+                    ? "ExifTool ready for EXIF, GPS, and QuickTime metadata writes."
+                    : "ExifTool was not found — files will copy without metadata writes."}
+                </span>
+              </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              <div className="matte-surface rounded-xl px-3.5 py-2.5">
-                <div className="text-[11px] text-[var(--text-muted)]">
-                  Files
-                </div>
-                <div className="text-xs font-semibold tabular-nums mt-0.5">
-                  {progress.current.toLocaleString()}{" "}
-                  <span className="text-[var(--text-muted)] font-normal">
-                    / {progress.total.toLocaleString()}
+              {!overlapError && (
+                <div className="flex items-center gap-2 ts-caption">
+                  <CheckCircle2
+                    className="w-4 h-4 text-[var(--success)] shrink-0"
+                    strokeWidth={1.5}
+                  />
+                  <span className="text-[var(--text-secondary)]">
+                    Destination is separate from your read-only source folders.
                   </span>
                 </div>
-              </div>
-
-              <div className="matte-surface rounded-xl px-3.5 py-2.5">
-                <div className="text-[11px] text-[var(--text-muted)]">Data</div>
-                <div className="text-xs font-semibold tabular-nums mt-0.5">
-                  {progress.totalBytes > 0 ? (
-                    <>
-                      {formatBytes(progress.bytesProcessed)}{" "}
-                      <span className="text-[var(--text-muted)] font-normal">
-                        / {formatBytes(progress.totalBytes)}
-                      </span>
-                    </>
-                  ) : (
-                    "—"
-                  )}
-                </div>
-              </div>
-
-              <div className="matte-surface rounded-xl px-3.5 py-2.5">
-                <div className="text-[11px] text-[var(--text-muted)] flex items-center gap-1">
-                  <Gauge className="w-3 h-3" />
-                  <span>Speed</span>
-                </div>
-                <div className="text-xs font-semibold tabular-nums mt-0.5">
-                  {progress.mbPerSec > 0 ? (
-                    <>
-                      {progress.mbPerSec.toFixed(1)} MB/s{" "}
-                      <span className="text-[var(--text-muted)] font-normal">
-                        · {progress.filesPerSec.toFixed(1)}/s
-                      </span>
-                    </>
-                  ) : (
-                    "—"
-                  )}
-                </div>
-              </div>
-
-              <div className="matte-surface rounded-xl px-3.5 py-2.5">
-                <div className="text-[11px] text-[var(--text-muted)] flex items-center gap-1">
-                  <Clock className="w-3 h-3" />
-                  <span>Remaining</span>
-                </div>
-                <div className="text-xs font-semibold tabular-nums mt-0.5">
-                  {progress.etaSeconds !== null
-                    ? formatEta(progress.etaSeconds)
-                    : "Estimating..."}
-                </div>
-              </div>
+              )}
             </div>
+          )}
+        </section>
 
-            <div className="flex items-center gap-2 text-xs text-[var(--text-muted)] pt-0.5">
-              <span className="shrink-0">Current:</span>
-              <span
-                className="font-mono truncate text-[var(--text-secondary)]"
-                title={progress.currentFile}
+        {/* 2. Checkpoint Resume */}
+        {activeCheckpoint && !overlapError && (
+          <section className="space-y-3">
+            <Banner
+              tone={activeCheckpoint.configMatches ? "info" : "warning"}
+              title={`Previous export checkpoint found (${activeCheckpoint.completedCount.toLocaleString()} completed ${
+                activeCheckpoint.completedCount === 1 ? "file" : "files"
+              })`}
+            >
+              {activeCheckpoint.configMatches
+                ? "Your settings match the previous run. You can resume to skip files already on disk."
+                : "Your layout, timezone, or review rules changed since the previous run. Starting fresh is recommended."}
+            </Banner>
+
+            <RadioGroup<ResumeChoice>
+              name="checkpoint-resume"
+              label="Resume or start fresh"
+              disabled={isBusy}
+              value={resumeFromCheckpoint ? "resume" : "fresh"}
+              onChange={(v) => setResumeFromCheckpoint(v === "resume")}
+              options={[
+                {
+                  value: "resume",
+                  label: "Resume export",
+                  description: `Skip ${activeCheckpoint.completedCount.toLocaleString()} already-exported files and continue where the last run stopped.`,
+                },
+                {
+                  value: "fresh",
+                  label: "Start fresh",
+                  description:
+                    "Ignore the saved checkpoint and export all files from the beginning.",
+                },
+              ]}
+            />
+          </section>
+        )}
+
+        {/* 3. Folder Structure */}
+        <section className="space-y-3">
+          <h2 className="ts-section">Folder structure</h2>
+          <RadioGroup<OutputMode>
+            name="output-mode"
+            label="Output folder structure"
+            disabled={isBusy}
+            value={decisions.outputMode}
+            onChange={(v) => updateDecisions({ outputMode: v })}
+            options={[
+              {
+                value: "preserve",
+                label: "Preserve Takeout folders",
+                description:
+                  "Keep the original Google Takeout folder structure intact.",
+              },
+              {
+                value: "year_month",
+                label: "Organize by YYYY/MM",
+                description:
+                  "Sort chronologically into Year/Month folders plus Unknown Date/.",
+              },
+              {
+                value: "flat",
+                label: "Flat export",
+                description:
+                  "Place all media into one folder with collision-safe renaming.",
+              },
+            ]}
+          />
+        </section>
+
+        {/* 4. Album Handling */}
+        <section className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="ts-section">
+              Album handling{" "}
+              <abbr
+                title="A hardlink lets the same photo appear inside both your timeline and an Album folder without using extra disk space. Falls back to copying on exFAT/FAT32 drives."
+                className="ts-caption font-normal text-[var(--text-muted)] underline decoration-dotted underline-offset-2 cursor-help ml-1"
               >
-                {progress.currentFile}
-              </span>
-            </div>
+                What is a hardlink?
+              </abbr>
+            </h2>
+            {hasZeroAlbums && showAlbumOptions && (
+              <Button
+                variant="ghost"
+                onClick={() => setShowAlbumOptions(false)}
+              >
+                Collapse
+              </Button>
+            )}
           </div>
-        )}
 
-        {/* Export Summary */}
-        {processReport && !isProcessing && (
-          <div className="liquid-glass rounded-2xl p-5 space-y-4">
-            <div className="flex items-center gap-2 text-sm font-semibold">
-              {processReport.cancelled ? (
-                <>
-                  <AlertTriangle className="w-4 h-4 text-amber-400" />
-                  <span>Export paused (checkpoint saved)</span>
-                </>
-              ) : (
-                <>
-                  <CheckCircle2 className="w-4 h-4 text-[var(--accent)]" />
-                  <span>Export complete</span>
-                </>
-              )}
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-              {[
-                { label: "Files exported", value: processReport.exportedCount },
-                {
-                  label: "Metadata embedded",
-                  value: processReport.metadataWritten,
-                },
-                {
-                  label: "Album hardlinks",
-                  value: processReport.hardlinksCreated ?? 0,
-                },
-                ...(processReport.resumedCount
-                  ? [
-                      {
-                        label: "Resumed (already done)",
-                        value: processReport.resumedCount,
-                      },
-                    ]
-                  : []),
-                { label: "Skipped", value: processReport.skippedCount },
-                { label: "Errors", value: processReport.errors.length },
-              ].map((s) => (
-                <div key={s.label} className="matte-surface rounded-xl p-3.5">
-                  <div className="text-xs text-[var(--text-muted)]">
-                    {s.label}
-                  </div>
-                  <div className="text-lg font-semibold tabular-nums mt-1">
-                    {s.value.toLocaleString()}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Footer */}
-      <div className="flex items-center justify-between gap-4 pt-4 border-t border-[var(--border-hairline)]">
-        <span className="text-xs text-[var(--text-muted)]">{footerHint}</span>
-
-        <div className="flex items-center gap-2.5 shrink-0">
-          {isProcessing && (
-            <button
-              onClick={handleCancelExport}
-              disabled={isCancelling}
-              className="px-4 py-2.5 rounded-xl text-sm font-medium border border-red-400/40 text-red-400 hover:bg-red-500/10 flex items-center gap-2 cursor-pointer disabled:opacity-50"
-            >
-              <Square className="w-3.5 h-3.5 fill-current" />
-              <span>{isCancelling ? "Cancelling..." : "Cancel"}</span>
-            </button>
-          )}
-
-          {processReport?.cancelled && !isProcessing && (
-            <button
-              onClick={handleStartNewArchive}
-              className="px-4 py-2.5 rounded-xl text-sm font-medium matte-surface hover:bg-[var(--surface-glass-hover)] flex items-center gap-2 cursor-pointer"
-            >
-              <RotateCcw className="w-4 h-4" />
-              <span>Start new archive</span>
-            </button>
-          )}
-
-          {processReport && !isProcessing && !processReport.cancelled ? (
-            <button
-              onClick={() => setActiveNav("reports")}
-              className="px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90 flex items-center gap-2 cursor-pointer"
-            >
-              <span>Continue to Reports</span>
-              <ArrowRight className="w-4 h-4" />
-            </button>
+          {hasZeroAlbums && !showAlbumOptions ? (
+            <Panel className="flex items-center justify-between gap-4">
+              <div className="ts-body text-[var(--text-secondary)]">
+                No albums found in your scanned sources.
+              </div>
+              <Button
+                variant="ghost"
+                disabled={isBusy}
+                onClick={() => setShowAlbumOptions(true)}
+              >
+                Change
+              </Button>
+            </Panel>
           ) : (
-            <button
-              onClick={handleStartExport}
-              disabled={!canStart}
-              className="px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] flex items-center gap-2 cursor-pointer disabled:opacity-40"
-            >
-              {isProcessing ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  Processing...
-                </>
-              ) : willResume ? (
-                <>
-                  <Play className="w-4 h-4" />
-                  Resume processing
-                </>
-              ) : (
-                <>
-                  <Play className="w-4 h-4" />
-                  Start processing
-                </>
-              )}
-            </button>
+            <RadioGroup<AlbumMode>
+              name="album-mode"
+              label="Album handling"
+              disabled={isBusy}
+              value={decisions.albumMode}
+              onChange={(v) => updateDecisions({ albumMode: v })}
+              options={[
+                {
+                  value: "keep_separate",
+                  label: "Keep albums separate",
+                  description:
+                    "Store album items in Albums/<Name> (or their original folder).",
+                },
+                {
+                  value: "hardlink",
+                  label: "Link albums (0 extra space)",
+                  description: hardlinkDesc,
+                },
+                {
+                  value: "merge",
+                  label: "Merge into timeline",
+                  description:
+                    "Sort album photos into YYYY/MM or flat output with everything else.",
+                },
+                {
+                  value: "skip_albums",
+                  label: "Skip album folders",
+                  description:
+                    "Export only main timeline folders and omit album copies.",
+                },
+              ]}
+            />
           )}
-        </div>
+        </section>
       </div>
-    </div>
+    </PageFrame>
   );
 }

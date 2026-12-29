@@ -1,10 +1,11 @@
 import { useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Download, Loader2, Sparkles, X } from "lucide-react";
+import { Download, Loader2 } from "lucide-react";
 import type { UpdateInfo } from "../store/useWorkspaceStore";
+import { Dialog, Button, Banner } from "./ui";
+import { isMac } from "../utils/format";
 
 const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
-const isMac = /Macintosh|Mac OS X/i.test(ua);
 const isLinux = /Linux/i.test(ua) && !/Android/i.test(ua);
 
 interface UpdateModalProps {
@@ -26,7 +27,7 @@ function renderInline(text: string): ReactNode[] {
       return (
         <code
           key={i}
-          className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-[11px] text-[var(--text-primary)]"
+          className="px-1.5 py-0.5 rounded-[4px] bg-[var(--surface-3)] font-mono ts-caption text-[var(--text-primary)]"
         >
           {token.slice(1, -1)}
         </code>
@@ -65,7 +66,7 @@ function renderChangelog(markdown: string): ReactNode[] {
       elements.push(
         <h4
           key={idx}
-          className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)] mt-4 mb-1.5"
+          className="ts-caption font-semibold uppercase tracking-wider text-[var(--text-primary)] mt-4 mb-1.5"
         >
           {renderInline(line.slice(4))}
         </h4>
@@ -75,7 +76,7 @@ function renderChangelog(markdown: string): ReactNode[] {
       elements.push(
         <h3
           key={idx}
-          className="text-sm font-semibold text-[var(--text-primary)] mt-2 mb-1.5"
+          className="ts-section text-[var(--text-primary)] mt-2 mb-1.5"
         >
           {renderInline(line.slice(3))}
         </h3>
@@ -84,7 +85,7 @@ function renderChangelog(markdown: string): ReactNode[] {
       listItems.push(
         <li
           key={idx}
-          className="text-xs leading-relaxed text-[var(--text-secondary)]"
+          className="ts-caption leading-5 text-[var(--text-secondary)]"
         >
           {renderInline(line.slice(2))}
         </li>
@@ -94,7 +95,7 @@ function renderChangelog(markdown: string): ReactNode[] {
       elements.push(
         <blockquote
           key={idx}
-          className="border-l-2 border-white/25 pl-3 my-2.5 text-xs italic text-[var(--text-muted)]"
+          className="border-l-2 border-[var(--border-strong)] pl-3 my-2.5 ts-caption text-[var(--text-muted)]"
         >
           {renderInline(line.slice(2))}
         </blockquote>
@@ -104,7 +105,7 @@ function renderChangelog(markdown: string): ReactNode[] {
       elements.push(
         <p
           key={idx}
-          className="text-xs leading-relaxed text-[var(--text-secondary)] my-1.5"
+          className="ts-caption leading-5 text-[var(--text-secondary)] my-1.5"
         >
           {renderInline(line)}
         </p>
@@ -122,8 +123,12 @@ export function UpdateModal({ info, onClose }: UpdateModalProps) {
 
   const handleUpdate = async () => {
     if (!info.downloadUrl) {
-      await invoke("open_url", { url: info.releaseUrl });
-      onClose();
+      try {
+        await invoke("open_url", { url: info.releaseUrl });
+        onClose();
+      } catch (err) {
+        setError(String(err));
+      }
       return;
     }
 
@@ -139,77 +144,59 @@ export function UpdateModal({ info, onClose }: UpdateModalProps) {
   };
 
   const downloadingLabel = isMac
-    ? "Verifying & downloading DMG..."
+    ? "Verifying and downloading DMG…"
     : isLinux
-    ? "Verifying & downloading update..."
-    : "Verifying & downloading installer...";
+    ? "Verifying and downloading update…"
+    : "Verifying and downloading installer…";
 
   const actionLabel = isMac || isLinux ? "Download update" : "Update now";
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4">
-      <div className="w-full max-w-lg rounded-2xl matte-surface border border-white/15 bg-[var(--bg-canvas)] shadow-2xl overflow-hidden">
-        {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-white/10">
-          <div className="flex items-center gap-2.5">
-            <Sparkles className="w-4 h-4 text-[var(--text-primary)]" />
-            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-              Update Available — v{info.latestVersion}
-            </h2>
-          </div>
-          {!installing && (
-            <button
-              onClick={onClose}
-              className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-              aria-label="Close"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
-        </div>
-
-        {/* Changelog Body */}
-        <div className="px-5 py-4 space-y-3">
-          <p className="text-xs text-[var(--text-muted)]">
-            You are currently on{" "}
-            <span className="font-mono">v{info.currentVersion}</span>.
-          </p>
-
-          <div className="max-h-72 overflow-y-auto rounded-xl border border-white/10 bg-black/25 p-4">
-            {renderChangelog(info.changelog)}
-          </div>
-
-          {error && <p className="text-xs text-red-400">Update failed: {error}</p>}
-        </div>
-
-        {/* Footer Actions */}
-        <div className="flex items-center justify-end gap-2.5 px-5 py-3.5 border-t border-white/10">
-          <button
-            onClick={onClose}
-            disabled={installing}
-            className="px-3.5 py-2 rounded-lg text-xs font-medium border border-white/15 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-white/5 transition-colors disabled:opacity-50 cursor-pointer"
-          >
+    <Dialog
+      open={true}
+      title={`Update available — v${info.latestVersion}`}
+      description={`You are currently on v${info.currentVersion}.`}
+      busy={installing}
+      onClose={onClose}
+      footer={
+        <>
+          <Button variant="secondary" disabled={installing} onClick={onClose}>
             Later
-          </button>
-          <button
-            onClick={handleUpdate}
+          </Button>
+          <Button
+            variant="primary"
             disabled={installing}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[var(--text-primary)] text-[var(--bg-canvas)] hover:opacity-90 transition-opacity disabled:opacity-60 cursor-pointer"
+            onClick={handleUpdate}
           >
             {installing ? (
               <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                {downloadingLabel}
+                <Loader2
+                  className="w-4 h-4 animate-spin"
+                  strokeWidth={1.5}
+                />
+                <span>{downloadingLabel}</span>
               </>
             ) : (
               <>
-                <Download className="w-3.5 h-3.5" />
-                {actionLabel}
+                <Download className="w-4 h-4" strokeWidth={1.5} />
+                <span>{actionLabel}</span>
               </>
             )}
-          </button>
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <div className="max-h-72 overflow-y-auto rounded-[8px] border border-[var(--border)] bg-[var(--surface-1)] p-3.5">
+          {renderChangelog(info.changelog)}
         </div>
+
+        {error && (
+          <Banner tone="danger" title="Update failed">
+            <span className="font-mono ts-caption break-all">{error}</span>
+          </Banner>
+        )}
       </div>
-    </div>
+    </Dialog>
   );
 }

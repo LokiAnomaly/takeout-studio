@@ -1,82 +1,84 @@
-import { useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { invoke } from "@tauri-apps/api/core";
 import {
-  FolderPlus,
   FileArchive,
+  FolderPlus,
   FolderOpen,
   X,
   Search,
-  Loader2,
-  CheckCircle2,
-  AlertTriangle,
   ArrowRight,
-  Trash2,
+  Copy,
+  Check,
+  RefreshCw,
 } from "lucide-react";
-import { useWorkspaceStore, ScanSummary } from "../store/useWorkspaceStore";
+import {
+  useWorkspaceStore,
+  areSourcesStale,
+} from "../store/useWorkspaceStore";
+import {
+  PageFrame,
+  Panel,
+  Button,
+  Banner,
+  PathText,
+  StatRow,
+  ProgressBar,
+  ContextMenu,
+  type ContextMenuItem,
+} from "../components/ui";
+import {
+  basename,
+  formatBytes,
+  formatElapsed,
+  isArchivePath,
+  isMac,
+  SOURCE_MODE_LABELS,
+} from "../utils/format";
 
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  return `${(bytes / Math.pow(1024, i)).toFixed(2)} ${units[i]}`;
-}
-
-function isArchivePath(p: string): boolean {
-  const lower = p.toLowerCase();
-  return (
-    lower.endsWith(".zip") ||
-    lower.endsWith(".tgz") ||
-    lower.endsWith(".tar.gz")
-  );
-}
-
-function basename(p: string): string {
-  const parts = p.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] || p;
-}
+const modKey = isMac ? "⌘" : "Ctrl+";
 
 export function ImportAnalyzeScreen() {
-  const {
-    scanSummary,
-    setScanSummary,
-    setProcessReport,
-    updateDecisions,
-    setActiveNav,
-  } = useWorkspaceStore();
+  const selectedPaths = useWorkspaceStore((s) => s.selectedPaths);
+  const scanSummary = useWorkspaceStore((s) => s.scanSummary);
+  const isScanning = useWorkspaceStore((s) => s.isScanning);
+  const scanError = useWorkspaceStore((s) => s.scanError);
+  const isProcessing = useWorkspaceStore((s) => s.isProcessing);
+  const addSelectedPaths = useWorkspaceStore((s) => s.addSelectedPaths);
+  const removeSelectedPath = useWorkspaceStore((s) => s.removeSelectedPath);
+  const clearSelectedPaths = useWorkspaceStore((s) => s.clearSelectedPaths);
+  const setScanError = useWorkspaceStore((s) => s.setScanError);
+  const runScan = useWorkspaceStore((s) => s.runScan);
+  const setActiveNav = useWorkspaceStore((s) => s.setActiveNav);
+  const showToast = useWorkspaceStore((s) => s.showToast);
 
-  const [selectedPaths, setSelectedPaths] = useState<string[]>(
-    scanSummary?.sourcePaths ?? []
-  );
-  const [isScanning, setIsScanning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [copiedError, setCopiedError] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    path: string;
+  } | null>(null);
 
-  function addUniquePaths(incoming: string[]) {
-    setError(null);
-    setSelectedPaths((prev) => {
-      const existing = new Set(prev.map((p) => p.toLowerCase()));
-      const next = [...prev];
-      for (const item of incoming) {
-        if (!existing.has(item.toLowerCase())) {
-          existing.add(item.toLowerCase());
-          next.push(item);
-        }
-      }
-      return next;
-    });
-  }
+  const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
 
-  async function handleAddFolders() {
-    const chosen = await open({
-      directory: true,
-      multiple: true,
-      title: "Select one or more extracted Takeout folders",
-    });
-    if (!chosen) return;
-    addUniquePaths(Array.isArray(chosen) ? chosen : [chosen]);
-  }
+  const isBusy = isScanning || isProcessing;
+  const sourcesStale = areSourcesStale(selectedPaths, scanSummary);
+  const hasValidScan = Boolean(scanSummary && !sourcesStale && !isScanning);
+
+  useEffect(() => {
+    if (!isScanning) {
+      setElapsedSeconds(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - started) / 1000));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [isScanning]);
 
   async function handleAddArchives() {
+    if (isBusy) return;
     const chosen = await open({
       directory: false,
       multiple: true,
@@ -92,259 +94,418 @@ export function ImportAnalyzeScreen() {
     const list = Array.isArray(chosen) ? chosen : [chosen];
     const valid = list.filter(isArchivePath);
     if (valid.length === 0) {
-      setError("Only .zip, .tgz, and .tar.gz archives are supported.");
+      setScanError("Only .zip, .tgz, and .tar.gz archives are supported.");
       return;
     }
-    addUniquePaths(valid);
+    addSelectedPaths(valid);
   }
 
-  function handleRemovePath(target: string) {
-    setSelectedPaths((prev) => prev.filter((p) => p !== target));
+  async function handleAddFolders() {
+    if (isBusy) return;
+    const chosen = await open({
+      directory: true,
+      multiple: true,
+      title: "Select one or more extracted Takeout folders",
+    });
+    if (!chosen) return;
+    addSelectedPaths(Array.isArray(chosen) ? chosen : [chosen]);
   }
 
-  function handleClearAll() {
-    setSelectedPaths([]);
-    setError(null);
-  }
-
-  async function handleAnalyze() {
-    if (selectedPaths.length === 0 || isScanning) return;
-    setError(null);
-    setIsScanning(true);
-
+  async function handleCopyText(value: string, label: string) {
     try {
-      const summary = await invoke<ScanSummary>("scan_takeout", {
-        paths: selectedPaths,
-      });
-      setScanSummary(summary);
-      setProcessReport(null);
-      updateDecisions({ approved: false });
-    } catch (err) {
-      setError(typeof err === "string" ? err : "Archive scan failed.");
-    } finally {
-      setIsScanning(false);
+      await navigator.clipboard.writeText(value);
+      showToast({ tone: "info", title: `${label} copied` });
+    } catch {
+      // Clipboard unavailable
     }
   }
 
-  return (
-    <div className="w-full flex-1 flex flex-col justify-between gap-6">
-      <div className="space-y-5">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">
-            Import & Analyze
-          </h1>
-          <p className="text-sm text-[var(--text-secondary)] mt-1">
-            Add one or more extracted Takeout folders, <code>.zip</code> parts,
-            or <code>.tgz</code> / <code>.tar.gz</code> archives. Sidecars match
-            automatically across parts, and sources stay strictly read-only.
-          </p>
-        </div>
+  async function handleCopyError() {
+    if (!scanError) return;
+    try {
+      await navigator.clipboard.writeText(scanError);
+      setCopiedError(true);
+      window.setTimeout(() => setCopiedError(false), 1500);
+    } catch {
+      // Clipboard unavailable
+    }
+  }
 
-        {/* Source Picker Card */}
-        <div className="liquid-glass rounded-2xl p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-sm font-semibold">Takeout sources</h2>
-              <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                Combine multiple folders (e.g. <code>Takeout</code>,{" "}
-                <code>Takeout 2</code>) or multi-part archives in one scan.
+  function handleRowKeyDown(
+    e: KeyboardEvent<HTMLDivElement>,
+    idx: number,
+    path: string
+  ) {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      rowRefs.current[Math.min(selectedPaths.length - 1, idx + 1)]?.focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      rowRefs.current[Math.max(0, idx - 1)]?.focus();
+    } else if ((e.key === "Delete" || e.key === "Backspace") && !isBusy) {
+      e.preventDefault();
+      removeSelectedPath(path);
+      const nextFocus = Math.min(selectedPaths.length - 2, idx);
+      window.requestAnimationFrame(() => {
+        if (nextFocus >= 0) rowRefs.current[nextFocus]?.focus();
+      });
+    }
+  }
+
+  const contextItems: ContextMenuItem[] = contextMenu
+    ? [
+        {
+          label: "Copy path",
+          onSelect: () => void handleCopyText(contextMenu.path, "Path"),
+        },
+        {
+          label: "Remove",
+          danger: true,
+          disabled: isBusy,
+          onSelect: () => removeSelectedPath(contextMenu.path),
+        },
+      ]
+    : [];
+
+  const totalMedia = scanSummary
+    ? scanSummary.photosFound + scanSummary.videosFound
+    : 0;
+  const sourceTypeLabel = scanSummary
+    ? SOURCE_MODE_LABELS[scanSummary.sourceMode] ??
+      (scanSummary.isZipArchive ? "Archive" : "Folder")
+    : "";
+
+  const sourceCountLabel = `${selectedPaths.length} ${
+    selectedPaths.length === 1 ? "source" : "sources"
+  }`;
+
+  const actionBarLeft = isScanning
+    ? `Reading ${sourceCountLabel}… (${formatElapsed(elapsedSeconds)})`
+    : isProcessing
+    ? "Export is running. Source changes are locked until it finishes."
+    : sourcesStale
+    ? "Sources changed. Analyze again to update results."
+    : hasValidScan && scanSummary
+    ? `${totalMedia.toLocaleString()} files analyzed from ${sourceCountLabel}.`
+    : selectedPaths.length > 0
+    ? `${sourceCountLabel} ready for read-only analysis.`
+    : "Add at least one Takeout archive or folder to begin.";
+
+  const actionBarRight = hasValidScan ? (
+    <>
+      <Button variant="secondary" disabled={isBusy} onClick={runScan}>
+        <RefreshCw className="w-4 h-4" strokeWidth={1.5} />
+        <span>Analyze again</span>
+      </Button>
+      <Button
+        variant="primary"
+        size="lg"
+        data-primary-action="true"
+        title={`Review findings (${modKey}Enter)`}
+        disabled={isBusy}
+        onClick={() => setActiveNav("review")}
+      >
+        <span>Review findings</span>
+        <ArrowRight className="w-4 h-4" strokeWidth={1.5} />
+      </Button>
+    </>
+  ) : (
+    <Button
+      variant="primary"
+      size="lg"
+      data-primary-action="true"
+      title={`Analyze sources (${modKey}Enter)`}
+      disabled={selectedPaths.length === 0 || isBusy}
+      onClick={runScan}
+    >
+      <Search className="w-4 h-4" strokeWidth={1.5} />
+      <span>
+        {isScanning
+          ? "Analyzing…"
+          : selectedPaths.length > 0
+          ? `Analyze ${sourceCountLabel}`
+          : "Analyze sources"}
+      </span>
+    </Button>
+  );
+
+  return (
+    <PageFrame
+      title="Sources"
+      subtitle="Add your Google Takeout folders or archives to scan media and metadata."
+      actionBarLeft={actionBarLeft}
+      actionBarRight={actionBarRight}
+    >
+      <div className="space-y-6">
+        {isProcessing && (
+          <Banner tone="info" title="Export in progress">
+            Source editing and re-analysis are locked until the active export
+            finishes.
+          </Banner>
+        )}
+
+        {sourcesStale && !isBusy && (
+          <Banner tone="warning" title="Sources changed. Analyze again">
+            Your source list no longer matches the previous scan. Analyze again
+            before opening Review or Export.
+          </Banner>
+        )}
+
+        {scanError && !isScanning && (
+          <Banner
+            tone="danger"
+            title="Could not analyze sources"
+            action={
+              <div className="flex items-center gap-2">
+                <Button variant="secondary" onClick={handleCopyError}>
+                  {copiedError ? (
+                    <Check className="w-3.5 h-3.5" strokeWidth={1.75} />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" strokeWidth={1.5} />
+                  )}
+                  <span>{copiedError ? "Copied" : "Copy"}</span>
+                </Button>
+                <Button
+                  variant="secondary"
+                  disabled={selectedPaths.length === 0 || isBusy}
+                  onClick={runScan}
+                >
+                  <span>Try again</span>
+                </Button>
+              </div>
+            }
+          >
+            <span className="font-mono ts-caption break-all">{scanError}</span>
+          </Banner>
+        )}
+
+        {/* Empty State vs. Source List */}
+        {selectedPaths.length === 0 ? (
+          <div className="max-w-[640px] mx-auto my-8 border border-dashed border-[var(--border-strong)] rounded-[8px] bg-[var(--surface-2)] px-6 py-12 text-center space-y-4">
+            <div className="space-y-1.5">
+              <div className="ts-section text-[var(--text-primary)]">
+                Drop Takeout folders or archives here
+              </div>
+              <p className="ts-body text-[var(--text-secondary)]">
+                Add every part of your Takeout together. Files are only read.
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                onClick={handleAddFolders}
-                disabled={isScanning}
-                className="px-3.5 py-2 rounded-xl text-xs font-medium matte-surface hover:bg-[var(--surface-glass-hover)] flex items-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                <FolderPlus className="w-4 h-4" />
-                <span>Add folder(s)</span>
-              </button>
-
-              <button
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              <Button
+                variant="primary"
+                size="lg"
+                title={`Add archives (${modKey}O)`}
+                disabled={isBusy}
                 onClick={handleAddArchives}
-                disabled={isScanning}
-                className="px-3.5 py-2 rounded-xl text-xs font-medium matte-surface hover:bg-[var(--surface-glass-hover)] flex items-center gap-2 cursor-pointer disabled:opacity-50"
               >
-                <FileArchive className="w-4 h-4" />
-                <span>Add .zip / .tgz</span>
-              </button>
+                <FileArchive className="w-4 h-4" strokeWidth={1.5} />
+                <span>Add archives</span>
+              </Button>
+              <Button
+                variant="secondary"
+                size="lg"
+                title={`Add folder (${modKey}Shift+O)`}
+                disabled={isBusy}
+                onClick={handleAddFolders}
+              >
+                <FolderPlus className="w-4 h-4" strokeWidth={1.5} />
+                <span>Add folder</span>
+              </Button>
+            </div>
 
-              {selectedPaths.length > 0 && (
-                <button
-                  onClick={handleClearAll}
-                  disabled={isScanning}
-                  className="px-3 py-2 rounded-xl text-xs font-medium text-[var(--text-muted)] hover:text-red-400 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Clear</span>
-                </button>
-              )}
+            <div className="ts-caption text-[var(--text-muted)]">
+              Supports extracted folders, <code>.zip</code>, <code>.tgz</code>,
+              and <code>.tar.gz</code> archives.
             </div>
           </div>
-
-          {selectedPaths.length === 0 ? (
-            <div className="matte-surface rounded-xl p-6 text-center space-y-2 border border-dashed border-[var(--border-hairline)]">
-              <FolderOpen className="w-5 h-5 mx-auto text-[var(--text-muted)]" />
-              <div className="text-xs font-medium text-[var(--text-secondary)]">
-                No folders or archives added yet
+        ) : (
+          <section className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="ts-section text-[var(--text-primary)]">
+                Selected sources ({selectedPaths.length})
               </div>
-              <div className="text-xs text-[var(--text-muted)]">
-                Use the buttons above to add extracted Takeout folders or
-                multi-part <code>.zip</code> / <code>.tgz</code> files.
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="secondary"
+                  title={`Add archives (${modKey}O)`}
+                  disabled={isBusy}
+                  onClick={handleAddArchives}
+                >
+                  <FileArchive className="w-4 h-4" strokeWidth={1.5} />
+                  <span>Add archives</span>
+                </Button>
+                <Button
+                  variant="secondary"
+                  title={`Add folder (${modKey}Shift+O)`}
+                  disabled={isBusy}
+                  onClick={handleAddFolders}
+                >
+                  <FolderPlus className="w-4 h-4" strokeWidth={1.5} />
+                  <span>Add folder</span>
+                </Button>
+                <Button
+                  variant="ghost"
+                  disabled={isBusy}
+                  onClick={clearSelectedPaths}
+                >
+                  <span>Clear all</span>
+                </Button>
               </div>
             </div>
-          ) : (
-            <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-              {selectedPaths.map((p) => {
+
+            <Panel
+              padded={false}
+              role="list"
+              aria-label="Selected Takeout sources"
+              className="divide-y divide-[var(--border)] overflow-hidden"
+            >
+              {selectedPaths.map((p, idx) => {
                 const archive = isArchivePath(p);
                 return (
                   <div
                     key={p}
-                    className="matte-surface rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3"
+                    ref={(el) => {
+                      rowRefs.current[idx] = el;
+                    }}
+                    role="listitem"
+                    tabIndex={0}
+                    onKeyDown={(e) => handleRowKeyDown(e, idx, p)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setContextMenu({ x: e.clientX, y: e.clientY, path: p });
+                    }}
+                    title="Press Delete to remove, or right-click for options"
+                    className="h-10 px-3 flex items-center gap-3 hover:bg-[var(--surface-3)] focus:bg-[var(--surface-3)] transition-colors duration-120"
                   >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      {archive ? (
-                        <FileArchive className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-                      ) : (
-                        <FolderOpen className="w-4 h-4 text-[var(--text-secondary)] shrink-0" />
-                      )}
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold truncate">
-                          {basename(p)}
-                        </div>
-                        <div
-                          className="text-[11px] font-mono text-[var(--text-muted)] truncate"
-                          title={p}
-                        >
-                          {p}
-                        </div>
-                      </div>
+                    {archive ? (
+                      <FileArchive
+                        className="w-4 h-4 text-[var(--text-muted)] shrink-0"
+                        strokeWidth={1.5}
+                      />
+                    ) : (
+                      <FolderOpen
+                        className="w-4 h-4 text-[var(--text-muted)] shrink-0"
+                        strokeWidth={1.5}
+                      />
+                    )}
+
+                    <span className="text-[13px] font-medium text-[var(--text-primary)] shrink-0 max-w-[220px] truncate">
+                      {basename(p)}
+                    </span>
+
+                    <div className="flex-1 min-w-0">
+                      <PathText
+                        path={p}
+                        boxed={false}
+                        maxLength={70}
+                        showCopy={true}
+                      />
                     </div>
 
                     <button
-                      onClick={() => handleRemovePath(p)}
-                      disabled={isScanning}
-                      className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-glass-hover)] cursor-pointer disabled:opacity-40 shrink-0"
-                      title="Remove source"
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => removeSelectedPath(p)}
+                      aria-label={`Remove ${basename(p)}`}
+                      title="Remove source (Delete)"
+                      className="p-1 rounded-[4px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer shrink-0"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      <X className="w-4 h-4" strokeWidth={1.5} />
                     </button>
                   </div>
                 );
               })}
-            </div>
-          )}
+            </Panel>
+          </section>
+        )}
 
-          {error && (
-            <div className="text-xs text-red-400 flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>{error}</span>
-            </div>
-          )}
-
-          <div className="flex items-center justify-between gap-4 pt-1">
-            <span className="text-xs text-[var(--text-muted)]">
-              {selectedPaths.length > 0
-                ? `${selectedPaths.length} source${
-                    selectedPaths.length === 1 ? "" : "s"
-                  } queued for read-only analysis`
-                : "Your original files are never modified."}
-            </span>
-
-            <button
-              onClick={handleAnalyze}
-              disabled={selectedPaths.length === 0 || isScanning}
-              className="px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90 flex items-center gap-2 cursor-pointer disabled:opacity-40 shrink-0"
-            >
-              {isScanning ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Analyzing...</span>
-                </>
-              ) : (
-                <>
-                  <Search className="w-4 h-4" />
-                  <span>Analyze archive</span>
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-
-        {/* Scan Result Preview */}
-        {scanSummary && !isScanning && (
-          <div className="liquid-glass rounded-2xl p-5 space-y-4">
+        {/* Active Scan Status */}
+        {isScanning && (
+          <Panel className="space-y-3" aria-live="polite">
             <div className="flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2 text-sm font-semibold">
-                <CheckCircle2 className="w-4 h-4 text-[var(--accent)]" />
-                <span>Analysis complete</span>
+              <div className="ts-section text-[var(--text-primary)]">
+                Reading {sourceCountLabel}
               </div>
-              <span className="text-xs font-mono text-[var(--text-muted)] truncate max-w-md">
-                {scanSummary.sourcePath}
+              <span className="ts-caption tabular-nums text-[var(--text-muted)]">
+                Elapsed {formatElapsed(elapsedSeconds)}
               </span>
             </div>
+            <ProgressBar
+              indeterminate
+              label={`Reading ${sourceCountLabel}`}
+            />
+            <p className="ts-caption text-[var(--text-muted)]">
+              Indexing media, pairing{" "}
+              <abbr
+                title="A small .json file Google Takeout exports alongside each photo with its original date, GPS, and album info."
+                className="underline decoration-dotted underline-offset-2 cursor-help"
+              >
+                sidecar
+              </abbr>{" "}
+              files, and auditing file health. Originals are not modified.
+            </p>
+          </Panel>
+        )}
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-              {[
+        {/* Inline Scan Summary */}
+        {hasValidScan && scanSummary && (
+          <section className="space-y-4">
+            <div>
+              <div className="ts-hero text-[var(--text-primary)]">
+                {totalMedia.toLocaleString()}{" "}
+                {totalMedia === 1 ? "file" : "files"} found
+              </div>
+              <div className="ts-body text-[var(--text-secondary)] mt-1">
+                {scanSummary.photosFound.toLocaleString()} photos,{" "}
+                {scanSummary.videosFound.toLocaleString()} videos,{" "}
+                {formatBytes(scanSummary.totalBytes)} total content size
+              </div>
+            </div>
+
+            <StatRow
+              items={[
                 {
-                  label: "Photos",
-                  value: scanSummary.photosFound.toLocaleString(),
+                  label: "Matched with Google details",
+                  value: scanSummary.readyToProcess,
                 },
                 {
-                  label: "Videos",
-                  value: scanSummary.videosFound.toLocaleString(),
-                },
-                {
-                  label: "Archive size",
-                  value: formatBytes(scanSummary.totalBytes),
-                },
-                {
-                  label: "JSON sidecars",
-                  value: scanSummary.jsonSidecars.toLocaleString(),
+                  label: "Without Google details",
+                  value: scanSummary.missingDates,
+                  note:
+                    scanSummary.existingExifCount > 0
+                      ? `${scanSummary.existingExifCount.toLocaleString()} have camera date`
+                      : undefined,
                 },
                 {
                   label: "Albums",
-                  value: scanSummary.albumsFound.toLocaleString(),
+                  value: scanSummary.albumsFound,
+                },
+                {
+                  label: "JSON files",
+                  value: scanSummary.jsonSidecars,
                 },
                 {
                   label: "Ignored",
-                  value: scanSummary.ignoredFiles.toLocaleString(),
+                  value: scanSummary.ignoredFiles,
                 },
-              ].map((stat) => (
-                <div
-                  key={stat.label}
-                  className="matte-surface rounded-xl px-3.5 py-2.5"
-                >
-                  <div className="text-[11px] text-[var(--text-muted)]">
-                    {stat.label}
-                  </div>
-                  <div className="text-sm font-semibold tabular-nums mt-0.5">
-                    {stat.value}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
+                {
+                  label: "Source type",
+                  value: sourceTypeLabel,
+                },
+              ]}
+            />
+          </section>
         )}
       </div>
 
-      {/* Footer */}
-      <div className="flex items-center justify-between gap-4 pt-4 border-t border-[var(--border-hairline)]">
-        <span className="text-xs text-[var(--text-muted)]">
-          {scanSummary
-            ? "Scan complete. Review your summary in Overview or jump straight to Review."
-            : "Add your Google Takeout sources and click Analyze archive to begin."}
-        </span>
-        <button
-          onClick={() => setActiveNav("overview")}
-          disabled={!scanSummary || isScanning}
-          className="px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90 flex items-center gap-2 cursor-pointer disabled:opacity-40 shrink-0"
-        >
-          <span>Continue to Overview</span>
-          <ArrowRight className="w-4 h-4" />
-        </button>
-      </div>
-    </div>
+      <ContextMenu
+        open={Boolean(contextMenu)}
+        x={contextMenu?.x ?? 0}
+        y={contextMenu?.y ?? 0}
+        items={contextItems}
+        onClose={() => setContextMenu(null)}
+      />
+    </PageFrame>
   );
 }

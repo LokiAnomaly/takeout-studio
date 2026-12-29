@@ -1,52 +1,212 @@
+import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  FileText,
   FolderOpen,
   Download,
-  CheckCircle2,
-  AlertTriangle,
+  Copy,
+  Check,
   RotateCcw,
+  RefreshCw,
 } from "lucide-react";
-import { useWorkspaceStore } from "../store/useWorkspaceStore";
+import {
+  useWorkspaceStore,
+  areSourcesStale,
+  getResolvedSources,
+  toDecisionsPayload,
+  type PreflightInfo,
+  type LastExportParams,
+} from "../store/useWorkspaceStore";
+import {
+  PageFrame,
+  Panel,
+  Button,
+  Banner,
+  PathText,
+  StatRow,
+  ContextMenu,
+  type StatItem,
+  type ContextMenuItem,
+} from "../components/ui";
+import { basename, isMac, openFolderLabel } from "../utils/format";
 
-const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
-const openFolderLabel = /Macintosh|Mac OS X/i.test(ua)
-  ? "Open in Finder"
-  : /Windows/i.test(ua)
-  ? "Open in Explorer"
-  : "Open folder";
+const modKey = isMac ? "⌘" : "Ctrl+";
 
 export function ReportsScreen() {
-  const {
-    processReport,
-    setScanSummary,
-    setOutputPath,
-    setProcessReport,
-    setActiveNav,
-  } = useWorkspaceStore();
+  const processReport = useWorkspaceStore((s) => s.processReport);
+  const scanSummary = useWorkspaceStore((s) => s.scanSummary);
+  const selectedPaths = useWorkspaceStore((s) => s.selectedPaths);
+  const decisions = useWorkspaceStore((s) => s.decisions);
+  const lastExportParams = useWorkspaceStore((s) => s.lastExportParams);
+  const isScanning = useWorkspaceStore((s) => s.isScanning);
+  const isProcessing = useWorkspaceStore((s) => s.isProcessing);
+  const exportError = useWorkspaceStore((s) => s.exportError);
+  const runExport = useWorkspaceStore((s) => s.runExport);
+  const resetSession = useWorkspaceStore((s) => s.resetSession);
+  const setActiveNav = useWorkspaceStore((s) => s.setActiveNav);
+  const showToast = useWorkspaceStore((s) => s.showToast);
+
+  const [openError, setOpenError] = useState<string | null>(null);
+  const [copiedReport, setCopiedReport] = useState(false);
+  const [copiedErrors, setCopiedErrors] = useState(false);
+  const [retryPreflight, setRetryPreflight] = useState<PreflightInfo | null>(
+    null
+  );
+  const [errorMenu, setErrorMenu] = useState<{
+    x: number;
+    y: number;
+    filePath: string;
+  } | null>(null);
+
+  const isBusy = isScanning || isProcessing;
+  const sourcesStale = areSourcesStale(selectedPaths, scanSummary);
+
+  const retryParams = useMemo<LastExportParams | null>(() => {
+    if (lastExportParams) return lastExportParams;
+    if (!processReport || !scanSummary) return null;
+    return {
+      sourcePaths: getResolvedSources(scanSummary),
+      outputPath: processReport.outputPath,
+      decisions: toDecisionsPayload(decisions),
+    };
+  }, [lastExportParams, processReport, scanSummary, decisions]);
+
+  const hasErrors = Boolean(
+    processReport && !processReport.cancelled && processReport.errors.length > 0
+  );
+
+  useEffect(() => {
+    setOpenError(null);
+  }, [processReport]);
+
+  useEffect(() => {
+    if (!hasErrors || !retryParams || isProcessing) {
+      setRetryPreflight(null);
+      return;
+    }
+
+    let cancelled = false;
+    invoke<PreflightInfo>("check_preflight", {
+      sourcePaths: retryParams.sourcePaths,
+      outputPath: retryParams.outputPath,
+      decisions: retryParams.decisions,
+    })
+      .then((info) => {
+        if (!cancelled) setRetryPreflight(info);
+      })
+      .catch(() => {
+        if (!cancelled) setRetryPreflight(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hasErrors, retryParams, isProcessing]);
+
+  async function copyText(text: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast({ tone: "info", title: `${label} copied` });
+    } catch {
+      // Clipboard unavailable
+    }
+  }
+
+  const errorMenuItems: ContextMenuItem[] = errorMenu
+    ? [
+        {
+          label: "Copy name",
+          onSelect: () =>
+            void copyText(basename(errorMenu.filePath), "File name"),
+        },
+        {
+          label: "Copy path",
+          onSelect: () => void copyText(errorMenu.filePath, "File path"),
+        },
+      ]
+    : [];
 
   if (!processReport) {
     return (
-      <div className="m-auto max-w-md text-center space-y-4">
-        <div className="w-12 h-12 rounded-2xl liquid-glass mx-auto flex items-center justify-center">
-          <FileText className="w-5 h-5 text-[var(--text-primary)]" />
+      <PageFrame
+        title="Done"
+        subtitle="Your export summary and any per-file errors will appear here."
+      >
+        <div className="max-w-[460px] mx-auto my-12 text-center space-y-4">
+          <div className="ts-section">No export finished yet</div>
+          <p className="ts-body text-[var(--text-secondary)]">
+            Run an export in step 3 to see how many files were written to your
+            library.
+          </p>
+          {exportError && (
+            <Banner tone="danger" className="text-left">
+              <span className="font-mono ts-caption break-all">
+                {exportError}
+              </span>
+            </Banner>
+          )}
+          <Button variant="primary" onClick={() => setActiveNav("process")}>
+            Go to Export
+          </Button>
         </div>
-        <h1 className="text-xl font-semibold tracking-tight">
-          No export report yet
-        </h1>
-        <p className="text-sm text-[var(--text-secondary)]">
-          Run an export in Stage 4 to view verification totals, hardlink counts,
-          and per-file error logs here.
-        </p>
-        <button
-          onClick={() => setActiveNav("process")}
-          className="px-4 py-2.5 rounded-xl text-sm font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer"
-        >
-          Go to Process & Export
-        </button>
-      </div>
+      </PageFrame>
     );
   }
+
+  const errorCount = processReport.errors.length;
+  const resumedCount = processReport.resumedCount ?? 0;
+  const totalInLibrary = processReport.exportedCount + resumedCount;
+  const hardlinksCreated = processReport.hardlinksCreated ?? 0;
+
+  const headline = processReport.cancelled
+    ? "Paused"
+    : errorCount > 0
+    ? `Finished with ${errorCount.toLocaleString()} ${
+        errorCount === 1 ? "error" : "errors"
+      }`
+    : `${totalInLibrary.toLocaleString()} ${
+        totalInLibrary === 1 ? "file is" : "files are"
+      } in your library`;
+
+  const subtitle = processReport.cancelled
+    ? `${totalInLibrary.toLocaleString()} files were written before pausing. Completed files remain intact and a checkpoint was saved.`
+    : errorCount > 0
+    ? `${totalInLibrary.toLocaleString()} files are in your library. Review the failed files below or retry them.`
+    : resumedCount > 0
+    ? `${processReport.exportedCount.toLocaleString()} this run, ${resumedCount.toLocaleString()} from before.`
+    : "Your original Takeout sources were left untouched.";
+
+  const canRetryFailed = Boolean(
+    hasErrors &&
+      retryParams &&
+      retryPreflight?.checkpoint?.configMatches === true &&
+      !retryPreflight?.overlapError &&
+      !isBusy &&
+      !sourcesStale
+  );
+
+  const statItems: StatItem[] = [
+    {
+      label: "Metadata written",
+      value: processReport.metadataWritten,
+    },
+    {
+      label: "Skipped",
+      value: processReport.skippedCount,
+      note: "Can include duplicates, trash, corrupted files or your skip rules.",
+    },
+    ...(hardlinksCreated > 0
+      ? [
+          {
+            label: "Album links",
+            value: hardlinksCreated,
+          },
+        ]
+      : []),
+    {
+      label: "Errors",
+      value: errorCount,
+    },
+  ];
 
   function handleSaveJson() {
     if (!processReport) return;
@@ -61,166 +221,234 @@ export function ReportsScreen() {
     URL.revokeObjectURL(url);
   }
 
-  async function handleOpenOutput() {
+  async function handleCopyReport() {
     if (!processReport) return;
-    await invoke("open_folder", { path: processReport.outputPath });
+    try {
+      await navigator.clipboard.writeText(
+        JSON.stringify(processReport, null, 2)
+      );
+      setCopiedReport(true);
+      window.setTimeout(() => setCopiedReport(false), 1500);
+    } catch {
+      // Clipboard unavailable
+    }
   }
 
-  function handleStartNewArchive() {
-    setScanSummary(null);
-    setProcessReport(null);
-    setOutputPath("");
-    setActiveNav("import");
+  async function handleCopyErrors() {
+    if (!processReport || processReport.errors.length === 0) return;
+    const text = processReport.errors
+      .map((e) => `${e.file}\t${e.reason}`)
+      .join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedErrors(true);
+      window.setTimeout(() => setCopiedErrors(false), 1500);
+    } catch {
+      // Clipboard unavailable
+    }
+  }
+
+  async function handleOpenOutput() {
+    if (!processReport) return;
+    setOpenError(null);
+    try {
+      await invoke("open_folder", { path: processReport.outputPath });
+    } catch (err) {
+      setOpenError(
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+          ? err.message
+          : "Could not open export folder."
+      );
+    }
+  }
+
+  async function handleRetryFailed() {
+    if (!canRetryFailed || !retryParams) return;
+    setActiveNav("process");
+    await runExport(true, retryParams);
   }
 
   return (
-    <div className="w-full flex-1 flex flex-col justify-between gap-6">
-      <div className="space-y-5">
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight">
-              Verification & Export Report
-            </h1>
-            <p className="text-sm text-[var(--text-secondary)] mt-1">
-              {processReport.cancelled
-                ? "Export was cancelled early. Completed files remain intact."
-                : "Your restored Google Photos library has been exported."}
-            </p>
-          </div>
-          <span className="matte-surface px-3 py-1 rounded-full text-xs font-medium flex items-center gap-1.5 shrink-0">
-            {processReport.cancelled ? (
-              <>
-                <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
-                <span>Cancelled</span>
-              </>
-            ) : (
-              <>
-                <CheckCircle2 className="w-3.5 h-3.5 text-[var(--accent)]" />
-                <span>Verified</span>
-              </>
-            )}
-          </span>
-        </div>
-
-        <div
-          className={`grid grid-cols-2 gap-3 ${
-            processReport.resumedCount
-              ? "sm:grid-cols-3 lg:grid-cols-6"
-              : "sm:grid-cols-5"
-          }`}
-        >
-          {[
-            {
-              label: "Files exported",
-              value: processReport.exportedCount.toLocaleString(),
-            },
-            {
-              label: "Metadata embedded",
-              value: processReport.metadataWritten.toLocaleString(),
-            },
-            {
-              label: "Album hardlinks",
-              value: (processReport.hardlinksCreated ?? 0).toLocaleString(),
-            },
-            ...(processReport.resumedCount
-              ? [
-                  {
-                    label: "Resumed",
-                    value: processReport.resumedCount.toLocaleString(),
-                  },
-                ]
-              : []),
-            {
-              label: "Skipped",
-              value: processReport.skippedCount.toLocaleString(),
-            },
-            {
-              label: "Errors",
-              value: processReport.errors.length.toLocaleString(),
-            },
-          ].map((stat) => (
-            <div
-              key={stat.label}
-              className="liquid-glass rounded-2xl p-4 space-y-1.5"
-            >
-              <div className="text-xs text-[var(--text-muted)]">
-                {stat.label}
-              </div>
-              <div className="text-xl font-semibold tabular-nums">
-                {stat.value}
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {/* Output path */}
-        <div className="liquid-glass rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
-          <div className="min-w-0">
-            <div className="text-xs text-[var(--text-muted)]">
-              Export destination
-            </div>
-            <div className="text-xs font-mono text-[var(--text-secondary)] break-all mt-1">
-              {processReport.outputPath}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2.5 shrink-0">
-            <button
-              onClick={handleSaveJson}
-              className="px-3.5 py-2 rounded-xl text-xs font-medium matte-surface hover:bg-[var(--surface-glass-hover)] flex items-center gap-2 cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Save JSON log</span>
-            </button>
-            <button
-              onClick={handleOpenOutput}
-              className="px-3.5 py-2 rounded-xl text-xs font-medium bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90 flex items-center gap-2 cursor-pointer"
-            >
-              <FolderOpen className="w-3.5 h-3.5" />
-              <span>{openFolderLabel}</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Per-file Error Log */}
-        <div className="liquid-glass rounded-2xl p-5 space-y-3">
-          <div className="text-sm font-semibold">
-            Per-file error log ({processReport.errors.length})
-          </div>
-          {processReport.errors.length === 0 ? (
-            <div className="text-xs text-[var(--text-muted)]">
-              No errors encountered during export.
-            </div>
-          ) : (
-            <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-              {processReport.errors.map((err, i) => (
-                <div
-                  key={`${err.file}-${i}`}
-                  className="matte-surface rounded-xl px-3.5 py-2.5 text-xs flex items-center justify-between gap-4"
-                >
-                  <span className="font-mono truncate">{err.file}</span>
-                  <span className="text-red-400 shrink-0">{err.reason}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Unified Footer */}
-      <div className="flex items-center justify-between gap-4 pt-4 border-t border-[var(--border-hairline)]">
-        <span className="text-xs text-[var(--text-muted)]">
-          Done with this archive? Clear the current session to import another
-          Takeout export.
+    <PageFrame
+      title={headline}
+      subtitle={subtitle}
+      actionBarLeft={
+        <span className="truncate block">
+          Destination: {processReport.outputPath}
         </span>
-        <button
-          onClick={handleStartNewArchive}
-          className="px-4 py-2.5 rounded-xl text-sm font-medium matte-surface hover:bg-[var(--surface-glass-hover)] flex items-center gap-2 cursor-pointer shrink-0"
-        >
-          <RotateCcw className="w-4 h-4" />
-          <span>Start new archive</span>
-        </button>
+      }
+      actionBarRight={
+        <>
+          <Button variant="ghost" disabled={isBusy} onClick={resetSession}>
+            <RotateCcw className="w-4 h-4" strokeWidth={1.5} />
+            <span>Start new archive</span>
+          </Button>
+          <Button variant="secondary" onClick={handleCopyReport}>
+            {copiedReport ? (
+              <Check
+                className="w-4 h-4 text-[var(--success)]"
+                strokeWidth={1.75}
+              />
+            ) : (
+              <Copy className="w-4 h-4" strokeWidth={1.5} />
+            )}
+            <span>{copiedReport ? "Copied" : "Copy report"}</span>
+          </Button>
+          <Button variant="secondary" onClick={handleSaveJson}>
+            <Download className="w-4 h-4" strokeWidth={1.5} />
+            <span>Save JSON log</span>
+          </Button>
+          {hasErrors && (
+            <Button
+              variant="secondary"
+              disabled={!canRetryFailed}
+              title={
+                canRetryFailed
+                  ? "Resume from the saved checkpoint to retry failed files"
+                  : "Requires a matching checkpoint in the destination folder"
+              }
+              onClick={handleRetryFailed}
+            >
+              <RefreshCw className="w-4 h-4" strokeWidth={1.5} />
+              <span>Retry failed files</span>
+            </Button>
+          )}
+          <Button
+            variant="primary"
+            size="lg"
+            data-primary-action="true"
+            title={`${openFolderLabel} (${modKey}Enter)`}
+            onClick={handleOpenOutput}
+          >
+            <FolderOpen className="w-4 h-4" strokeWidth={1.5} />
+            <span>{openFolderLabel}</span>
+          </Button>
+        </>
+      }
+    >
+      <div className="max-w-[920px] space-y-6">
+        {openError && (
+          <Banner tone="danger" title="Could not open destination folder">
+            {openError}
+          </Banner>
+        )}
+
+        {exportError && (
+          <Banner tone="danger" title="Export error">
+            <span className="font-mono ts-caption break-all">
+              {exportError}
+            </span>
+          </Banner>
+        )}
+
+        {processReport.cancelled && (
+          <Banner
+            tone="warning"
+            title="Export paused"
+            action={
+              <Button
+                variant="secondary"
+                disabled={isBusy}
+                onClick={() => setActiveNav("process")}
+              >
+                Resume in Export
+              </Button>
+            }
+          >
+            Your checkpoint is saved in the destination folder. Return to Export
+            to continue where you left off.
+          </Banner>
+        )}
+
+        {/* Stats */}
+        <StatRow
+          className={
+            hardlinksCreated > 0 ? "lg:grid-cols-4" : "lg:grid-cols-3"
+          }
+          items={statItems}
+        />
+
+        {/* Destination Path */}
+        <section className="space-y-2">
+          <div className="ts-caption font-medium text-[var(--text-muted)]">
+            Export destination
+          </div>
+          <PathText path={processReport.outputPath} maxLength={90} />
+        </section>
+
+        {/* Error Table — hidden when empty */}
+        {errorCount > 0 && (
+          <section className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="ts-section">
+                Failed files ({errorCount.toLocaleString()})
+              </h2>
+              <Button variant="secondary" onClick={handleCopyErrors}>
+                {copiedErrors ? (
+                  <Check
+                    className="w-3.5 h-3.5 text-[var(--success)]"
+                    strokeWidth={1.75}
+                  />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" strokeWidth={1.5} />
+                )}
+                <span>{copiedErrors ? "Copied" : "Copy all"}</span>
+              </Button>
+            </div>
+
+            <Panel padded={false} className="overflow-hidden">
+              <div className="max-h-72 overflow-y-auto">
+                <table className="w-full border-collapse text-left">
+                  <thead className="sticky top-0 bg-[var(--surface-1)] border-b border-[var(--border)]">
+                    <tr>
+                      <th className="px-3 py-2 ts-caption font-medium text-[var(--text-muted)]">
+                        File
+                      </th>
+                      <th className="px-3 py-2 ts-caption font-medium text-[var(--text-muted)]">
+                        Reason
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border)]">
+                    {processReport.errors.map((err, i) => (
+                      <tr
+                        key={`${err.file}-${i}`}
+                        title="Right-click to copy file name or path"
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setErrorMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            filePath: err.file,
+                          });
+                        }}
+                        className="hover:bg-[var(--surface-3)]"
+                      >
+                        <td className="px-3 py-2 font-mono ts-caption text-[var(--text-secondary)] break-all select-text">
+                          {err.file}
+                        </td>
+                        <td className="px-3 py-2 ts-caption text-[var(--danger)] select-text whitespace-nowrap">
+                          {err.reason}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </Panel>
+          </section>
+        )}
       </div>
-    </div>
+
+      <ContextMenu
+        open={Boolean(errorMenu)}
+        x={errorMenu?.x ?? 0}
+        y={errorMenu?.y ?? 0}
+        items={errorMenuItems}
+        onClose={() => setErrorMenu(null)}
+      />
+    </PageFrame>
   );
 }
