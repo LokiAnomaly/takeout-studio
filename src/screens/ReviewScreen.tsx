@@ -227,10 +227,7 @@ export function ReviewScreen() {
     );
   }
 
-  const showCameraDateWarning =
-    scanSummary.existingExifCount > 0 &&
-    (decisions.missingDateRule === "parse_filename" ||
-      decisions.missingDateRule === "use_folder_year");
+  
 
   const activeFileList: string[] = (() => {
     switch (selectedId) {
@@ -459,13 +456,13 @@ export function ReviewScreen() {
                       value: "parse_filename",
                       label: "Parse date from filename",
                       description:
-                        "Reads dates from IMG_, PXL_, VID_, Screenshot_, or WhatsApp filenames.",
+                        "Reads dates from IMG_, PXL_, VID_, Screenshot_, or WhatsApp filenames when no camera EXIF date exists.",
                     },
                     {
                       value: "use_folder_year",
                       label: "Fallback to folder year",
                       description:
-                        "Uses 1 January, 12:00 from the parent 'Photos from YYYY' folder when no filename date is found.",
+                        "Uses 1 January, 12:00 from the parent 'Photos from YYYY' folder when no camera EXIF or filename date exists.",
                     },
                     {
                       value: "keep_as_is",
@@ -482,14 +479,7 @@ export function ReviewScreen() {
                   ]}
                 />
 
-                {showCameraDateWarning && (
-                  <Banner tone="warning">
-                    {scanSummary.existingExifCount.toLocaleString()} of these
-                    files already have a camera date. This rule can replace it
-                    in the exported copy. Originals are not changed. Copy file
-                    as-is keeps camera dates.
-                  </Banner>
-                )}
+                
               </div>
             )}
 

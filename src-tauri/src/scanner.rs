@@ -65,19 +65,19 @@ pub fn scan_sources(paths: &[String]) -> Result<ScanSummary, String> {
 
             if is_photo {
                 photos_found += 1;
-                if let Some(parent) = entry.logical_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let folder_name = parent
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or_default();
-                        let lower = folder_name.to_ascii_lowercase();
-                        if !lower.starts_with("photos from ")
-                            && lower != "google photos"
-                            && lower != "takeout"
-                        {
-                            album_dirs.insert(parent.to_path_buf());
-                        }
+                if let Some(parent) = entry.logical_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let folder_name = parent
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    let lower = folder_name.to_ascii_lowercase();
+                    if !lower.starts_with("photos from ")
+                        && lower != "google photos"
+                        && lower != "takeout"
+                    {
+                        album_dirs.insert(parent.to_path_buf());
                     }
                 }
             } else {
@@ -124,17 +124,16 @@ pub fn scan_sources(paths: &[String]) -> Result<ScanSummary, String> {
                 },
                 _ => match entry.read_prefix(65_536, cache) {
                     Ok(h) if !h.is_empty() => {
-                        let wrong =
-                            archive::detect_wrong_extension(&entry.logical_path, &h).map(
-                                |detected| {
-                                    let declared = entry
-                                        .logical_path
-                                        .extension()
-                                        .and_then(|e| e.to_str())
-                                        .unwrap_or("?");
-                                    format!("{} (.{} → .{})", display, declared, detected)
-                                },
-                            );
+                        let wrong = archive::detect_wrong_extension(&entry.logical_path, &h).map(
+                            |detected| {
+                                let declared = entry
+                                    .logical_path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .unwrap_or("?");
+                                format!("{} (.{} → .{})", display, declared, detected)
+                            },
+                        );
                         let has_exif = archive::is_photo_path(&entry.logical_path)
                             && dates::has_embedded_exif_date_from_bytes(&h);
                         (wrong, has_exif, false)
@@ -271,5 +270,6 @@ pub fn scan_sources(paths: &[String]) -> Result<ScanSummary, String> {
         corrupted_files,
         suspicious_date_files,
         wrong_extension_files,
+        scan_warnings: collected.scan_warnings,
     })
 }

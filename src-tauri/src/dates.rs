@@ -149,8 +149,7 @@ pub fn embedded_exif_matches(
 
     if let Some((lat, lon)) = target_gps {
         match emb.gps {
-            Some((elat, elon))
-                if (elat - lat).abs() < 0.0002 && (elon - lon).abs() < 0.0002 => {}
+            Some((elat, elon)) if (elat - lat).abs() < 0.0002 && (elon - lon).abs() < 0.0002 => {}
             _ => return false,
         }
     }
@@ -317,11 +316,11 @@ pub fn parse_date_from_filename(path: &Path) -> Option<NaiveDateTime> {
 pub fn parse_year_from_folder(path: &Path) -> Option<NaiveDateTime> {
     let p = patterns();
     for ancestor in path.ancestors().skip(1) {
-        if let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) {
-            if let Some(caps) = p.folder_year.captures(name.trim()) {
-                let year: i32 = caps[1].parse().ok()?;
-                return build_dt(year, 1, 1, 12, 0, 0);
-            }
+        if let Some(name) = ancestor.file_name().and_then(|n| n.to_str())
+            && let Some(caps) = p.folder_year.captures(name.trim())
+        {
+            let year: i32 = caps[1].parse().ok()?;
+            return build_dt(year, 1, 1, 12, 0, 0);
         }
     }
     None

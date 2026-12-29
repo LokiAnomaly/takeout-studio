@@ -1,6 +1,49 @@
 import { create } from "zustand";
-import { invoke } from "@tauri-apps/api/core";
+import {
+  scanTakeout,
+  startExport,
+  cancelExport as invokeCancelExport,
+} from "../api";
 import type { BannerTone } from "../components/ui/Banner";
+import type {
+  MissingDateRule,
+  DuplicateRule,
+  AmbiguousRule,
+  OutputMode,
+  AlbumMode,
+  TimezoneMode,
+  SuspiciousDateRule,
+  ReviewDecisions,
+  ExportDecisionsPayload,
+  ScanWarning,
+  ScanSummary,
+  CheckpointInfo,
+  PreflightInfo,
+  ProcessProgress,
+  ProcessErrorItem,
+  ProcessReport,
+  UpdateInfo,
+} from "../contracts";
+
+export type {
+  MissingDateRule,
+  DuplicateRule,
+  AmbiguousRule,
+  OutputMode,
+  AlbumMode,
+  TimezoneMode,
+  SuspiciousDateRule,
+  ReviewDecisions,
+  ExportDecisionsPayload,
+  ScanWarning,
+  ScanSummary,
+  CheckpointInfo,
+  PreflightInfo,
+  ProcessProgress,
+  ProcessErrorItem,
+  ProcessReport,
+  UpdateInfo,
+};
 
 export type NavSection =
   | "overview"
@@ -13,124 +56,10 @@ export type NavSection =
 export type ThemeId = "mono" | "stone" | "clay" | "sage";
 export type ColorMode = "dark" | "light";
 
-export type MissingDateRule =
-  | "parse_filename"
-  | "use_folder_year"
-  | "keep_as_is"
-  | "skip";
-export type DuplicateRule = "keep_first" | "keep_all";
-export type AmbiguousRule = "skip" | "use_first_match";
-export type OutputMode = "preserve" | "year_month" | "flat";
-export type AlbumMode = "keep_separate" | "hardlink" | "merge" | "skip_albums";
-export type TimezoneMode = "gps_then_local" | "local" | "utc";
-export type SuspiciousDateRule =
-  | "keep_as_is"
-  | "fallback_filename"
-  | "write_anyway";
-
-export interface ReviewDecisions {
-  missingDateRule: MissingDateRule;
-  duplicateRule: DuplicateRule;
-  ambiguousRule: AmbiguousRule;
-  skipTrash: boolean;
-  writeFavorites: boolean;
-  writePeopleTags: boolean;
-  outputMode: OutputMode;
-  albumMode: AlbumMode;
-  fixWrongExtensions: boolean;
-  skipCorrupted: boolean;
-  suspiciousDateRule: SuspiciousDateRule;
-  approved: boolean;
-  timezoneMode: TimezoneMode;
-}
-
-export type ExportDecisionsPayload = Omit<ReviewDecisions, "approved">;
-
-export interface ScanSummary {
-  sourcePath: string;
-  sourcePaths: string[];
-  isZipArchive: boolean;
-  totalBytes: number;
-  photosFound: number;
-  videosFound: number;
-  jsonSidecars: number;
-  albumsFound: number;
-  ignoredFiles: number;
-  readyToProcess: number;
-  missingDates: number;
-  possibleDuplicates: number;
-  ambiguousMatches: number;
-  trashFilesFound: number;
-  existingExifCount: number;
-  corruptedFilesFound: number;
-  suspiciousDatesFound: number;
-  wrongExtensionsFound: number;
-  missingFiles: string[];
-  duplicateFiles: string[];
-  ambiguousFiles: string[];
-  trashFiles: string[];
-  existingExifFiles: string[];
-  corruptedFiles: string[];
-  suspiciousDateFiles: string[];
-  wrongExtensionFiles: string[];
-  sourceMode: string;
-}
-
-export interface CheckpointInfo {
-  completedCount: number;
-  configMatches: boolean;
-  createdUnix: number;
-}
-
-export interface PreflightInfo {
-  availableBytes: number;
-  exiftoolAvailable: boolean;
-  checkpoint: CheckpointInfo | null;
-  overlapError: string | null;
-}
-
-export interface ProcessProgress {
-  current: number;
-  total: number;
-  bytesProcessed: number;
-  totalBytes: number;
-  percent: number;
-  currentFile: string;
-  stage: string;
-  filesPerSec: number;
-  mbPerSec: number;
-  etaSeconds: number | null;
-}
-
-export interface ProcessErrorItem {
-  file: string;
-  reason: string;
-}
-
-export interface ProcessReport {
-  resumedCount?: number;
-  outputPath: string;
-  exportedCount: number;
-  metadataWritten: number;
-  skippedCount: number;
-  cancelled: boolean;
-  hardlinksCreated: number;
-  errors: ProcessErrorItem[];
-}
-
 export interface LastExportParams {
   sourcePaths: string[];
   outputPath: string;
   decisions: ExportDecisionsPayload;
-}
-
-export interface UpdateInfo {
-  hasUpdate: boolean;
-  currentVersion: string;
-  latestVersion: string;
-  changelog: string;
-  downloadUrl: string | null;
-  releaseUrl: string;
 }
 
 export interface ToastMessage {
@@ -140,7 +69,6 @@ export interface ToastMessage {
   actionLabel?: string;
   actionNav?: NavSection;
 }
-
 // --- Safe localStorage helpers (never persist approved, scanSummary, or reports) ---
 const LS_KEYS = {
   theme: "ts_theme",
@@ -463,9 +391,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ isScanning: true, scanError: null });
 
     try {
-      const summary = await invoke<ScanSummary>("scan_takeout", {
-        paths: pathsToScan,
-      });
+      const summary = await scanTakeout(pathsToScan);;
       set((s) => ({
         scanSummary: summary,
         selectedPaths:
@@ -544,7 +470,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     });
 
     try {
-      const report = await invoke<ProcessReport>("start_export", {
+      const report = await startExport({
         sourcePaths: params.sourcePaths,
         outputPath: params.outputPath,
         decisions: params.decisions,
@@ -623,7 +549,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (!isProcessing || isCancelling) return;
     set({ isCancelling: true });
     try {
-      await invoke("cancel_export");
+      await invokeCancelExport();;
     } catch (err) {
       set({
         isCancelling: false,

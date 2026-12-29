@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { checkPreflight, openFolder } from "../api";
 import {
   FolderOpen,
   Download,
@@ -85,11 +85,7 @@ export function ReportsScreen() {
     }
 
     let cancelled = false;
-    invoke<PreflightInfo>("check_preflight", {
-      sourcePaths: retryParams.sourcePaths,
-      outputPath: retryParams.outputPath,
-      decisions: retryParams.decisions,
-    })
+    checkPreflight({ sourcePaths: retryParams.sourcePaths, outputPath: retryParams.outputPath, decisions: retryParams.decisions })
       .then((info) => {
         if (!cancelled) setRetryPreflight(info);
       })
@@ -156,6 +152,7 @@ export function ReportsScreen() {
   const resumedCount = processReport.resumedCount ?? 0;
   const totalInLibrary = processReport.exportedCount + resumedCount;
   const hardlinksCreated = processReport.hardlinksCreated ?? 0;
+  const albumCopiesFallback = processReport.albumCopiesFallback ?? 0;
 
   const headline = processReport.cancelled
     ? "Paused"
@@ -199,6 +196,16 @@ export function ReportsScreen() {
           {
             label: "Album links",
             value: hardlinksCreated,
+            note: "Zero extra disk space (hardlinked).",
+          },
+        ]
+      : []),
+    ...(albumCopiesFallback > 0
+      ? [
+          {
+            label: "Album copies (fallback)",
+            value: albumCopiesFallback,
+            note: "Destination filesystem did not support hardlinks; copied instead.",
           },
         ]
       : []),
@@ -252,7 +259,7 @@ export function ReportsScreen() {
     if (!processReport) return;
     setOpenError(null);
     try {
-      await invoke("open_folder", { path: processReport.outputPath });
+      await openFolder(processReport.outputPath);
     } catch (err) {
       setOpenError(
         typeof err === "string"
@@ -365,7 +372,11 @@ export function ReportsScreen() {
         {/* Stats */}
         <StatRow
           className={
-            hardlinksCreated > 0 ? "lg:grid-cols-4" : "lg:grid-cols-3"
+            statItems.length >= 5
+              ? "lg:grid-cols-5"
+              : statItems.length === 4
+              ? "lg:grid-cols-4"
+              : "lg:grid-cols-3"
           }
           items={statItems}
         />

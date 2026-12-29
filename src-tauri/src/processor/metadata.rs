@@ -41,6 +41,9 @@ pub(crate) struct ParsedMetadata {
     pub(crate) description: Option<String>,
     pub(crate) favorited: bool,
     pub(crate) people: Vec<String>,
+    /// True when metadata was synthesized solely from filename/folder fallback rules
+    /// (no Google JSON sidecar). Existing valid camera EXIF dates must not be overwritten.
+    pub(crate) fallback_only: bool,
 }
 
 impl ParsedMetadata {
@@ -50,6 +53,15 @@ impl ParsedMetadata {
             || self.description.is_some()
             || (decisions.write_favorites && self.favorited)
             || (decisions.write_people_tags && !self.people.is_empty())
+    }
+
+    /// Returns true if this is a fallback-only date rule and the photo already has
+    /// a valid embedded camera EXIF date that should be preserved intact.
+    pub(crate) fn should_preserve_existing_exif(&self, path: &Path, header: &[u8]) -> bool {
+        if !self.fallback_only || !archive::is_photo_path(path) {
+            return false;
+        }
+        dates::has_embedded_exif_date_from_bytes(header)
     }
 
     pub(crate) fn can_skip_exiftool(
@@ -106,9 +118,7 @@ fn resolve_sidecar_timestamp(
 
     if dates::check_suspicious_unix_timestamp(secs).is_some() {
         return match decisions.suspicious_date_rule.as_str() {
-            "write_anyway" => {
-                timezone::resolve_utc_timestamp(secs, gps, &decisions.timezone_mode)
-            }
+            "write_anyway" => timezone::resolve_utc_timestamp(secs, gps, &decisions.timezone_mode),
             "fallback_filename" => dates::parse_date_from_filename(logical_path)
                 .or_else(|| dates::parse_year_from_folder(logical_path))
                 .map(timezone::resolve_local_filename_timestamp),
@@ -152,5 +162,6 @@ pub(crate) fn parse_sidecar_raw(
         description,
         favorited,
         people,
+        fallback_only: false,
     })
 }

@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn album_folder_name(logical_path: &Path) -> Option<String> {
     let parent = logical_path.parent()?;
@@ -58,10 +58,7 @@ pub(crate) fn ensure_parent_dir(
     Ok(())
 }
 
-pub(crate) fn reserve_unique_dest(
-    desired: PathBuf,
-    reserved: &Mutex<HashSet<PathBuf>>,
-) -> PathBuf {
+pub(crate) fn reserve_unique_dest(desired: PathBuf, reserved: &Mutex<HashSet<PathBuf>>) -> PathBuf {
     let mut guard = reserved.lock().unwrap();
     if !guard.contains(&desired) && !desired.exists() {
         guard.insert(desired.clone());
@@ -106,10 +103,10 @@ pub(crate) fn compute_desired_dest(
 
     match decisions.output_mode.as_str() {
         "year_month" => {
-            if decisions.album_mode == "keep_separate" {
-                if let Some(album) = album_name {
-                    return out_root.join("Albums").join(album).join(file_name);
-                }
+            if decisions.album_mode == "keep_separate"
+                && let Some(album) = album_name
+            {
+                return out_root.join("Albums").join(album).join(file_name);
             }
             if let Some(t) = ts {
                 out_root
@@ -121,10 +118,10 @@ pub(crate) fn compute_desired_dest(
             }
         }
         "flat" => {
-            if decisions.album_mode == "keep_separate" {
-                if let Some(album) = album_name {
-                    return out_root.join("Albums").join(album).join(file_name);
-                }
+            if decisions.album_mode == "keep_separate"
+                && let Some(album) = album_name
+            {
+                return out_root.join("Albums").join(album).join(file_name);
             }
             out_root.join(file_name)
         }
@@ -144,13 +141,29 @@ pub(crate) struct AlbumLink {
     pub(crate) logical_path: PathBuf,
 }
 
-pub fn create_album_hardlink(primary_dest: &Path, album_dest: &Path) -> io::Result<()> {
-    if fs::hard_link(primary_dest, album_dest).is_err() {
-        fs::copy(primary_dest, album_dest)?;
-    }
-    Ok(())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlbumLinkMethod {
+    Hardlink,
+    CopyFallback,
 }
 
+pub(crate) struct AlbumLinkOutcome {
+    pub(crate) total_created: u64,
+    pub(crate) failed: Vec<(PathBuf, String)>,
+}
+
+pub fn create_album_hardlink(
+    primary_dest: &Path,
+    album_dest: &Path,
+) -> io::Result<AlbumLinkMethod> {
+    if fs::hard_link(primary_dest, album_dest).is_ok() {
+        return Ok(AlbumLinkMethod::Hardlink);
+    }
+    fs::copy(primary_dest, album_dest)?;
+    Ok(AlbumLinkMethod::CopyFallback)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn materialize_album_links(
     primary_dest: &Path,
     links: &[AlbumLink],
@@ -159,16 +172,22 @@ pub(crate) fn materialize_album_links(
     reserved: &Mutex<HashSet<PathBuf>>,
     created_dirs: &Mutex<HashSet<PathBuf>>,
     hardlinks_created: &AtomicU64,
-) -> u64 {
+    album_copies_fallback: &AtomicU64,
+) -> AlbumLinkOutcome {
     if links.is_empty() {
-        return 0;
+        return AlbumLinkOutcome {
+            total_created: 0,
+            failed: Vec::new(),
+        };
     }
     let final_file_name = primary_dest
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
 
-    let mut created = 0u64;
+    let mut total_created = 0u64;
+    let mut failed = Vec::new();
+
     for link in links {
         let desired = if decisions.output_mode == "preserve" {
             let mut d = out_root.join(&link.logical_path);
@@ -182,12 +201,31 @@ pub(crate) fn materialize_album_links(
         };
 
         let album_dest = reserve_unique_dest(desired, reserved);
-        if ensure_parent_dir(&album_dest, created_dirs).is_ok()
-            && create_album_hardlink(primary_dest, &album_dest).is_ok()
-        {
-            hardlinks_created.fetch_add(1, Ordering::Relaxed);
-            created += 1;
+        if let Err(err) = ensure_parent_dir(&album_dest, created_dirs) {
+            failed.push((
+                album_dest,
+                format!("Could not create album folder: {}", err),
+            ));
+            continue;
+        }
+
+        match create_album_hardlink(primary_dest, &album_dest) {
+            Ok(AlbumLinkMethod::Hardlink) => {
+                hardlinks_created.fetch_add(1, Ordering::Relaxed);
+                total_created += 1;
+            }
+            Ok(AlbumLinkMethod::CopyFallback) => {
+                album_copies_fallback.fetch_add(1, Ordering::Relaxed);
+                total_created += 1;
+            }
+            Err(err) => {
+                failed.push((album_dest, format!("Album link failed: {}", err)));
+            }
         }
     }
-    created
+
+    AlbumLinkOutcome {
+        total_created,
+        failed,
+    }
 }

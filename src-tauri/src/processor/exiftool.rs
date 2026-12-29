@@ -7,11 +7,15 @@ use crate::processor::metadata::ParsedMetadata;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use tauri::AppHandle;
 #[cfg(target_os = "macos")]
 use tauri::Manager;
 
 const QUICKTIME_VIDEO_EXTS: &[&str] = &["mp4", "mov", "m4v", "3gp"];
+const MAX_STDERR_LINES: usize = 8;
 
 fn is_quicktime_video(path: &Path) -> bool {
     archive::is_ext(path, QUICKTIME_VIDEO_EXTS)
@@ -53,16 +57,16 @@ fn resolve_macos_exiftool(resource_dir: Option<&Path>) -> ExifToolInvocation {
         }
     }
 
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(dir) = exe_path.parent() {
-            for candidate in [
-                dir.join("../Resources/resources/exiftool/exiftool"),
-                dir.join("../Resources/exiftool/exiftool"),
-                dir.join("resources/exiftool/exiftool"),
-            ] {
-                if candidate.is_file() {
-                    return ExifToolInvocation::PerlScript(candidate);
-                }
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(dir) = exe_path.parent()
+    {
+        for candidate in [
+            dir.join("../Resources/resources/exiftool/exiftool"),
+            dir.join("../Resources/exiftool/exiftool"),
+            dir.join("resources/exiftool/exiftool"),
+        ] {
+            if candidate.is_file() {
+                return ExifToolInvocation::PerlScript(candidate);
             }
         }
     }
@@ -159,9 +163,17 @@ pub(crate) fn is_exiftool_available(resource_dir: Option<&Path>) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MetadataWriteOutcome {
+    Written,
+    AlreadyCorrect,
+    Failed(String),
+}
+
 enum ExecOutcome {
     Updated,
     Unchanged,
+    Error(String),
     ProcessDied,
 }
 
@@ -170,6 +182,8 @@ pub(crate) struct ExifWorker {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr_lines: Arc<Mutex<Vec<String>>>,
+    stderr_thread: Option<JoinHandle<()>>,
 }
 
 impl ExifWorker {
@@ -187,23 +201,73 @@ impl ExifWorker {
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .ok()?;
 
         let stdin = child.stdin.take()?;
         let stdout = BufReader::new(child.stdout.take()?);
+        let stderr = child.stderr.take()?;
+        let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stderr_buf = Arc::clone(&stderr_lines);
+
+        let stderr_thread = thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let trimmed = line.trim().to_string();
+                if !trimmed.is_empty()
+                    && let Ok(mut guard) = stderr_buf.lock()
+                {
+                    if guard.len() >= MAX_STDERR_LINES {
+                        guard.remove(0);
+                    }
+                    guard.push(trimmed);
+                }
+                line.clear();
+            }
+        });
+
         Some(Self {
             resource_dir,
             child,
             stdin,
             stdout,
+            stderr_lines,
+            stderr_thread: Some(stderr_thread),
         })
+    }
+
+    fn take_stderr_summary(&self) -> String {
+        if let Ok(mut guard) = self.stderr_lines.lock()
+            && !guard.is_empty()
+        {
+            let joined = guard.join(" | ");
+            guard.clear();
+            return joined;
+        }
+        // Brief yield so the stderr reader thread can flush trailing error lines
+        thread::sleep(Duration::from_millis(5));
+        if let Ok(mut guard) = self.stderr_lines.lock() {
+            let joined = guard.join(" | ");
+            guard.clear();
+            return joined;
+        }
+        String::new()
+    }
+
+    fn clear_stderr(&self) {
+        if let Ok(mut guard) = self.stderr_lines.lock() {
+            guard.clear();
+        }
     }
 
     fn respawn(&mut self) -> bool {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
         if let Some(fresh) = Self::spawn(self.resource_dir.clone()) {
             *self = fresh;
             true
@@ -284,6 +348,7 @@ impl ExifWorker {
     }
 
     fn execute_once(&mut self, args: &[String]) -> ExecOutcome {
+        self.clear_stderr();
         for arg in args {
             if writeln!(self.stdin, "{}", arg).is_err() {
                 return ExecOutcome::ProcessDied;
@@ -294,20 +359,40 @@ impl ExifWorker {
         }
 
         let mut line = String::new();
-        let mut succeeded = false;
+        let mut updated = false;
+        let mut unchanged = false;
+        let mut had_error = false;
+
         while self.stdout.read_line(&mut line).unwrap_or(0) > 0 {
             let trimmed = line.trim();
             if trimmed.contains("1 image files updated")
                 || trimmed.contains("1 image files created")
             {
-                succeeded = true;
+                updated = true;
+            } else if trimmed.contains("1 image files unchanged") {
+                unchanged = true;
+            } else if trimmed.contains("weren't updated due to errors")
+                || trimmed.contains("weren't created due to errors")
+                || trimmed.contains("0 image files updated")
+                || trimmed.contains("0 image files created")
+            {
+                had_error = true;
             }
+
             if trimmed == "{ready}" {
-                return if succeeded {
-                    ExecOutcome::Updated
+                if updated {
+                    return ExecOutcome::Updated;
+                }
+                if unchanged && !had_error {
+                    return ExecOutcome::Unchanged;
+                }
+                let stderr_msg = self.take_stderr_summary();
+                let reason = if !stderr_msg.is_empty() {
+                    format!("ExifTool failed: {}", stderr_msg)
                 } else {
-                    ExecOutcome::Unchanged
+                    "ExifTool could not write metadata to this file".to_string()
                 };
+                return ExecOutcome::Error(reason);
             }
             line.clear();
         }
@@ -315,18 +400,30 @@ impl ExifWorker {
         ExecOutcome::ProcessDied
     }
 
-    fn execute_args(&mut self, args: &[String]) -> bool {
+    fn execute_args(&mut self, args: &[String]) -> MetadataWriteOutcome {
         if !validate_exiftool_args(args) {
-            return false;
+            return MetadataWriteOutcome::Failed(
+                "Unsafe control characters in ExifTool arguments".into(),
+            );
         }
         match self.execute_once(args) {
-            ExecOutcome::Updated => true,
-            ExecOutcome::Unchanged => false,
+            ExecOutcome::Updated => MetadataWriteOutcome::Written,
+            ExecOutcome::Unchanged => MetadataWriteOutcome::AlreadyCorrect,
+            ExecOutcome::Error(msg) => MetadataWriteOutcome::Failed(msg),
             ExecOutcome::ProcessDied => {
                 if self.respawn() {
-                    matches!(self.execute_once(args), ExecOutcome::Updated)
+                    match self.execute_once(args) {
+                        ExecOutcome::Updated => MetadataWriteOutcome::Written,
+                        ExecOutcome::Unchanged => MetadataWriteOutcome::AlreadyCorrect,
+                        ExecOutcome::Error(msg) => MetadataWriteOutcome::Failed(msg),
+                        ExecOutcome::ProcessDied => MetadataWriteOutcome::Failed(
+                            "ExifTool worker crashed repeatedly".into(),
+                        ),
+                    }
                 } else {
-                    false
+                    MetadataWriteOutcome::Failed(
+                        "ExifTool worker exited and could not be respawned".into(),
+                    )
                 }
             }
         }
@@ -338,13 +435,13 @@ impl ExifWorker {
         dest: &Path,
         meta: &ParsedMetadata,
         decisions: &ReviewDecisions,
-    ) -> bool {
+    ) -> MetadataWriteOutcome {
         if archive::has_unsafe_path_chars(src) || archive::has_unsafe_path_chars(dest) {
-            return false;
+            return MetadataWriteOutcome::Failed("Unsafe characters in file path".into());
         }
         let mut args = Self::build_tag_args(dest, meta, decisions);
         if args.is_empty() {
-            return false;
+            return MetadataWriteOutcome::AlreadyCorrect;
         }
 
         args.push("-m".to_string());
@@ -353,7 +450,19 @@ impl ExifWorker {
         args.push(src.to_string_lossy().into_owned());
         args.push("-execute".to_string());
 
-        self.execute_args(&args) && dest.exists()
+        let outcome = self.execute_args(&args);
+        match outcome {
+            MetadataWriteOutcome::Written | MetadataWriteOutcome::AlreadyCorrect => {
+                if dest.exists() {
+                    outcome
+                } else {
+                    MetadataWriteOutcome::Failed(
+                        "ExifTool reported success but did not create destination file".into(),
+                    )
+                }
+            }
+            MetadataWriteOutcome::Failed(msg) => MetadataWriteOutcome::Failed(msg),
+        }
     }
 
     pub(crate) fn write_metadata_in_place(
@@ -361,13 +470,13 @@ impl ExifWorker {
         dest: &Path,
         meta: &ParsedMetadata,
         decisions: &ReviewDecisions,
-    ) -> bool {
+    ) -> MetadataWriteOutcome {
         if archive::has_unsafe_path_chars(dest) {
-            return false;
+            return MetadataWriteOutcome::Failed("Unsafe characters in file path".into());
         }
         let mut args = Self::build_tag_args(dest, meta, decisions);
         if args.is_empty() {
-            return false;
+            return MetadataWriteOutcome::AlreadyCorrect;
         }
 
         args.push("-m".to_string());
@@ -383,5 +492,8 @@ impl ExifWorker {
         let _ = self.stdin.flush();
         drop(self.stdin);
         let _ = self.child.wait();
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
     }
 }

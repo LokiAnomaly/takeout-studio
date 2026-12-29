@@ -71,16 +71,16 @@ pub fn resolve_utc_timestamp(
             })
         }
         _ => {
-            if let Some((lat, lon)) = gps {
-                if let Some(tz) = lookup_tz_from_gps(lat, lon) {
-                    let local_dt = tz.from_utc_datetime(&utc_naive);
-                    let offset_secs = local_dt.offset().fix().local_minus_utc();
-                    return Some(ResolvedTimestamp {
-                        local_dt: local_dt.naive_local(),
-                        utc_dt: utc_naive,
-                        offset: Some(format_offset_secs(offset_secs)),
-                    });
-                }
+            if let Some((lat, lon)) = gps
+                && let Some(tz) = lookup_tz_from_gps(lat, lon)
+            {
+                let local_dt = tz.from_utc_datetime(&utc_naive);
+                let offset_secs = local_dt.offset().fix().local_minus_utc();
+                return Some(ResolvedTimestamp {
+                    local_dt: local_dt.naive_local(),
+                    utc_dt: utc_naive,
+                    offset: Some(format_offset_secs(offset_secs)),
+                });
             }
             let local_dt = Local.from_utc_datetime(&utc_naive);
             let offset_secs = local_dt.offset().fix().local_minus_utc();
