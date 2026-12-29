@@ -14,24 +14,36 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    # The first run compiles Skia from source, which is slow. Later runs reuse the cache.
+    timeout-minutes: 180
     defaults:
       run:
         working-directory: native
+    env:
+      # Link the C runtime statically, so the exe needs no VC++ redistributable.
+      # Skia has no prebuilt binaries for this, so it is compiled from source.
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            native/target
+          key: native-crt-static-${{ runner.os }}-${{ hashFiles('native/Cargo.lock') }}
       - run: cargo build --release --locked
-      # Skia has no prebuilt static-CRT binaries, so ship the VC++ runtime beside the exe.
-      - name: Collect files
+      # Fail the run if the exe still imports a VC++ runtime DLL.
+      - name: Check runtime linking
         shell: pwsh
         run: |
-          New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/takeout-studio-native.exe, LICENSE dist
-          foreach ($dll in "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll") {
-            Copy-Item "$env:SystemRoot\System32\$dll" dist
-          }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1).FullName
+          $imports = & $dumpbin /dependents target/release/takeout-studio-native.exe
+          $imports
+          if ($imports -match "vcruntime|msvcp") { throw "The exe still needs the VC++ runtime." }
       - uses: actions/upload-artifact@v4
         with:
           name: takeout-studio-native-windows
-          path: native/dist
+          path: native/target/release/takeout-studio-native.exe
           if-no-files-found: error
