@@ -463,6 +463,34 @@ export function ImportAnalyzeScreen() {
               </div>
             </div>
 
+            {scanSummary.scanWarnings && scanSummary.scanWarnings.length > 0 && (
+              <Banner
+                tone="warning"
+                title={`Scan completed with ${scanSummary.scanWarnings.length.toLocaleString()} ${
+                  scanSummary.scanWarnings.length === 1 ? "warning" : "warnings"
+                }`}
+              >
+                <div className="space-y-1.5">
+                  <p>
+                    Some folders or archive entries could not be read and were
+                    excluded from this scan:
+                  </p>
+                  <ul className="list-disc pl-4 space-y-0.5 font-mono ts-caption">
+                    {scanSummary.scanWarnings.slice(0, 5).map((w, idx) => (
+                      <li key={idx} className="break-all">
+                        {w.entry ?? w.source} — {w.reason}
+                      </li>
+                    ))}
+                  </ul>
+                  {scanSummary.scanWarnings.length > 5 && (
+                    <div className="ts-caption text-[var(--text-muted)]">
+                      and {(scanSummary.scanWarnings.length - 5).toLocaleString()} more
+                    </div>
+                  )}
+                </div>
+              </Banner>
+            )}
+
             <StatRow
               items={[
                 {

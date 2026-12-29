@@ -1,6 +1,5 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { ProcessProgress } from "../store/useWorkspaceStore";
-
+import type { ProcessProgress } from "../contracts";
 export function onProcessProgress(
   handler: (progress: ProcessProgress) => void
 ): Promise<UnlistenFn> {

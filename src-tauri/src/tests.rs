@@ -69,11 +69,31 @@ fn sample_jpeg_with_exif_datetime() -> Vec<u8> {
     bytes
 }
 
+fn png_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut crc = flate2::Crc::new();
+    crc.update(chunk_type);
+    crc.update(data);
+    let mut out = Vec::with_capacity(12 + data.len());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc.sum().to_be_bytes());
+    out
+}
+
 fn sample_png_bytes() -> Vec<u8> {
-    vec![
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
-        b'R',
-    ]
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    // 1x1 8-bit grayscale IHDR
+    out.extend_from_slice(&png_chunk(
+        b"IHDR",
+        &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0],
+    ));
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&[0, 0]).unwrap();
+    let compressed = encoder.finish().unwrap();
+    out.extend_from_slice(&png_chunk(b"IDAT", &compressed));
+    out.extend_from_slice(&png_chunk(b"IEND", &[]));
+    out
 }
 
 fn append_tar_bytes<W: Write>(tar: &mut TarBuilder<W>, path: &str, data: &[u8]) {
@@ -1104,4 +1124,191 @@ fn stamps_macos_creation_and_modification_timestamps() {
     assert_eq!(created, target_ts);
 
     let _ = fs::remove_file(&temp_file);
+}
+
+#[test]
+fn review_decisions_validates_known_values_and_rejects_invalid_strings() {
+    let valid = default_test_decisions();
+    assert!(valid.validate().is_ok());
+
+    let mut bad_output = valid.clone();
+    bad_output.output_mode = "invalid_layout".into();
+    assert!(bad_output.validate().is_err());
+
+    let mut bad_tz = valid.clone();
+    bad_tz.timezone_mode = "mars_time".into();
+    assert!(bad_tz.validate().is_err());
+
+    let mut bad_album = valid;
+    bad_album.album_mode = "symlink".into();
+    assert!(bad_album.validate().is_err());
+}
+
+#[test]
+fn output_dir_lock_rejects_concurrent_lock_and_releases_on_drop() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("takeout_studio_dir_lock_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let lock1 = checkpoint::OutputDirLock::acquire(&temp_dir)
+        .expect("First output directory lock should succeed");
+
+    // Second concurrent lock on the same directory must fail
+    assert!(checkpoint::OutputDirLock::acquire(&temp_dir).is_err());
+
+    // Dropping the first lock releases it and removes the lock file
+    drop(lock1);
+    let lock2 = checkpoint::OutputDirLock::acquire(&temp_dir)
+        .expect("Second lock should succeed after first lock drops");
+    drop(lock2);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn checkpoint_requires_dest_size_and_fails_on_missing_file() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "takeout_studio_ckpt_size_req_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let decisions = default_test_decisions();
+    let hash = checkpoint::compute_config_hash(&decisions);
+    let writer = CheckpointWriter::open_with_seed(&temp_dir, &hash, &[]).unwrap();
+
+    // Recording a non-existent destination must return an error instead of writing dest_size: null
+    let missing_dest = temp_dir.join("2024/01/missing.jpg");
+    assert!(
+        writer
+            .record("Takeout/missing.jpg::10", &temp_dir, &missing_dest, true, 0)
+            .is_err()
+    );
+    drop(writer);
+
+    // Manually write a checkpoint entry missing dest_size -> loader must reject it
+    let existing = temp_dir.join("real.jpg");
+    fs::write(&existing, b"hello").unwrap();
+    let ckpt_content = format!(
+        "{{\"type\":\"header\",\"version\":1,\"config_hash\":\"{}\",\"created_unix\":1700000000}}\n\
+         {{\"type\":\"done\",\"key\":\"Takeout/real.jpg::5\",\"dest_rel\":\"real.jpg\",\"metadata_written\":true,\"hardlinks\":0}}\n",
+        hash
+    );
+    fs::write(checkpoint::checkpoint_path(&temp_dir), ckpt_content).unwrap();
+    assert!(checkpoint::load_valid_checkpoint(&temp_dir).is_none());
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn e2e_surfaces_album_link_failure_and_does_not_checkpoint_incomplete_job() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("takeout_studio_album_fail_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    let src_dir = temp_dir.join("Takeout_Src");
+    let photos_dir = src_dir.join("Takeout/Google Photos/Photos from 2023");
+    let album_src_dir = src_dir.join("Takeout/Google Photos/Trip Album");
+    let out_dir = temp_dir.join("Restored_Out");
+    fs::create_dir_all(&photos_dir).unwrap();
+    fs::create_dir_all(&album_src_dir).unwrap();
+    fs::create_dir_all(out_dir.join("Albums")).unwrap();
+
+    // Block creation of `Albums/Trip Album` directory by placing a regular file there
+    fs::write(out_dir.join("Albums/Trip Album"), b"blocker").unwrap();
+
+    let photo = valid_jpeg_bytes(33);
+    fs::write(photos_dir.join("IMG_01.jpg"), &photo).unwrap();
+    fs::write(
+        photos_dir.join("IMG_01.jpg.supplemental-metadata.json"),
+        br#"{"photoTakenTime":{"timestamp":"1700000000"}}"#,
+    )
+    .unwrap();
+    fs::write(album_src_dir.join("IMG_01.jpg"), &photo).unwrap();
+
+    let sources = vec![src_dir.to_string_lossy().into_owned()];
+    let mut decisions = default_test_decisions();
+    decisions.timezone_mode = "utc".into();
+
+    let sink = RecordingSink::new();
+    let cancel = CancelToken::new();
+    let report = processor::run_export_with_sink(
+        None,
+        &sink,
+        &cancel,
+        &sources,
+        &out_dir.to_string_lossy(),
+        &decisions,
+        false,
+    )
+    .expect("Export should return report with album error");
+
+    assert_eq!(report.exported_count, 1);
+    assert_eq!(report.hardlinks_created, 0);
+    assert!(
+        !report.errors.is_empty(),
+        "Album link creation failure must be surfaced in report.errors"
+    );
+    // Incomplete job must NOT be checkpointed as completed
+    assert!(checkpoint::load_valid_checkpoint(&out_dir).is_none());
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn e2e_surfaces_exiftool_failure_and_does_not_checkpoint_failed_file() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("takeout_studio_exif_fail_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    let src_dir = temp_dir.join("Takeout_Src");
+    let photos_dir = src_dir.join("Takeout/Google Photos/Photos from 2023");
+    let out_dir = temp_dir.join("Restored_Out");
+    fs::create_dir_all(&photos_dir).unwrap();
+
+    // Truncated/corrupted JPEG header: non-empty with valid JPEG magic bytes so ExifTool rejects it
+    let broken_jpg = vec![
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01,
+    ];
+    fs::write(photos_dir.join("CORRUPT.jpg"), &broken_jpg).unwrap();
+    fs::write(
+        photos_dir.join("CORRUPT.jpg.supplemental-metadata.json"),
+        br#"{"photoTakenTime":{"timestamp":"1700000000"}}"#,
+    )
+    .unwrap();
+
+    let sources = vec![src_dir.to_string_lossy().into_owned()];
+    let mut decisions = default_test_decisions();
+    decisions.timezone_mode = "utc".into();
+
+    let preflight =
+        processor::check_preflight(None, &sources, &out_dir.to_string_lossy(), Some(&decisions));
+
+    if preflight.exiftool_available {
+        let sink = RecordingSink::new();
+        let cancel = CancelToken::new();
+        let report = processor::run_export_with_sink(
+            None,
+            &sink,
+            &cancel,
+            &sources,
+            &out_dir.to_string_lossy(),
+            &decisions,
+            false,
+        )
+        .expect("Export should return report with ExifTool error");
+
+        assert_eq!(report.exported_count, 1);
+        assert_eq!(report.metadata_written, 0);
+        assert!(
+            !report.errors.is_empty(),
+            "ExifTool failure on corrupted JPEG must be surfaced in report.errors"
+        );
+        // Failed metadata job must NOT be checkpointed as completed
+        assert!(checkpoint::load_valid_checkpoint(&out_dir).is_none());
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
 }

@@ -2,14 +2,60 @@ use crate::models::{CheckpointInfo, ReviewDecisions};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 pub const CHECKPOINT_FILENAME: &str = ".takeout-studio-checkpoint.jsonl";
+pub const OUTPUT_LOCK_FILENAME: &str = ".takeout-studio.lock";
 const CHECKPOINT_VERSION: u32 = 1;
 const SYNC_EVERY_N_RECORDS: usize = 32;
+
+/// Cross-process exclusive OS file lock on the export output directory.
+/// Prevents two separate Takeout Studio instances from writing or truncating
+/// the same destination folder and checkpoint concurrently.
+pub struct OutputDirLock {
+    file: Option<File>,
+    path: PathBuf,
+}
+
+impl OutputDirLock {
+    pub fn acquire(out_root: &Path) -> Result<Self, String> {
+        let path = out_root.join(OUTPUT_LOCK_FILENAME);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| format!("Cannot create output folder lock: {}", e))?;
+
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                file: Some(file),
+                path,
+            }),
+            Err(TryLockError::WouldBlock) => Err(
+                "Another Takeout Studio instance is currently exporting to this destination folder."
+                    .into(),
+            ),
+            Err(TryLockError::Error(e)) => {
+                Err(format!("Could not lock destination folder: {}", e))
+            }
+        }
+    }
+}
+
+impl Drop for OutputDirLock {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+            drop(file);
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -92,7 +138,7 @@ pub fn compute_config_hash(d: &ReviewDecisions) -> String {
 
 /// Reads an existing checkpoint, ignores any truncated/corrupted trailing line
 /// from a hard power cut, and retains only entries whose exported file still exists
-/// inside `out_root` with the expected byte size.
+/// inside `out_root` with the recorded byte size.
 pub fn load_valid_checkpoint(out_root: &Path) -> Option<LoadedCheckpoint> {
     let canon_root = fs::canonicalize(out_root).ok()?;
     let path = checkpoint_path(out_root);
@@ -129,6 +175,9 @@ pub fn load_valid_checkpoint(out_root: &Path) -> Option<LoadedCheckpoint> {
                 if seen_keys.contains(&entry.key) {
                     continue;
                 }
+                let Some(expected_size) = entry.dest_size else {
+                    continue;
+                };
                 if !is_safe_relative_path(&entry.dest_rel) {
                     continue;
                 }
@@ -142,12 +191,7 @@ pub fn load_valid_checkpoint(out_root: &Path) -> Option<LoadedCheckpoint> {
                 let Ok(meta) = fs::metadata(&canon_dest) else {
                     continue;
                 };
-                if !meta.is_file() {
-                    continue;
-                }
-                if let Some(expected_size) = entry.dest_size
-                    && meta.len() != expected_size
-                {
+                if !meta.is_file() || meta.len() != expected_size {
                     continue;
                 }
                 seen_keys.insert(entry.key.clone());
@@ -266,12 +310,12 @@ impl CheckpointWriter {
             ));
         }
 
-        let dest_size = fs::metadata(dest).map(|m| m.len()).ok();
+        let dest_size = fs::metadata(dest)?.len();
 
         let rec = CheckpointRecord::Done(DoneEntry {
             key: key.to_string(),
             dest_rel,
-            dest_size,
+            dest_size: Some(dest_size),
             metadata_written,
             hardlinks,
         });

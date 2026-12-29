@@ -1,4 +1,5 @@
 use crate::dates;
+use crate::models::ScanWarning;
 use flate2::read::GzDecoder;
 use jwalk::WalkDir;
 use std::collections::HashMap;
@@ -10,6 +11,7 @@ use zip::ZipArchive;
 
 const IO_BUF_CAPACITY: usize = 256 * 1024;
 const MAX_PRELOADED_JSON_BYTES: u64 = 2 * 1024 * 1024; // 2 MB cap per JSON sidecar
+const MAX_TOTAL_PRELOADED_JSON_BYTES: u64 = 128 * 1024 * 1024; // 128 MB cumulative TGZ JSON budget
 const HEADER_AUDIT_BYTES: usize = 65_536;
 
 pub const PHOTO_EXTS: &[&str] = &[
@@ -94,6 +96,7 @@ pub struct CollectedSources {
     pub source_mode: String,
     pub preloaded_jsons: HashMap<PathBuf, String>,
     pub tgz_audits: HashMap<(PathBuf, usize), TgzMediaAudit>,
+    pub scan_warnings: Vec<ScanWarning>,
 }
 
 pub type ZipCache = HashMap<PathBuf, ZipArchive<BufReader<File>>>;
@@ -523,8 +526,10 @@ pub fn format_source_label(
 }
 
 /// Collects all entries across one or more folders, `.zip`, and/or `.tgz`/`.tar.gz` archives.
-/// `.tgz` files are streamed once sequentially during collection to capture JSON sidecars,
-/// media audits (when `compute_audits` is true), and full BLAKE3 hashes (when `compute_tgz_hashes` is true).
+/// `.tgz` files are streamed once sequentially during collection to capture JSON sidecars
+/// (within a 128 MB total memory budget), media audits (when `compute_audits` is true),
+/// and full BLAKE3 hashes (when `compute_tgz_hashes` is true).
+/// Unreadable folder or archive entries are recorded in `scan_warnings` rather than silently omitted.
 pub fn collect_sources(
     paths: &[String],
     compute_audits: bool,
@@ -536,7 +541,10 @@ pub fn collect_sources(
 
     let mut entries: Vec<ArchiveEntry> = Vec::new();
     let mut preloaded_jsons: HashMap<PathBuf, String> = HashMap::new();
+    let mut preloaded_json_bytes: u64 = 0;
+    let mut json_budget_warned = false;
     let mut tgz_audits: HashMap<(PathBuf, usize), TgzMediaAudit> = HashMap::new();
+    let mut scan_warnings: Vec<ScanWarning> = Vec::new();
 
     let mut folder_count = 0usize;
     let mut zip_count = 0usize;
@@ -551,7 +559,18 @@ pub fn collect_sources(
         if path.is_dir() {
             folder_count += 1;
             let root_name = path.file_name().and_then(|n| n.to_str());
-            for entry in WalkDir::new(path).into_iter().flatten() {
+            for entry_res in WalkDir::new(path) {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(err) => {
+                        scan_warnings.push(ScanWarning {
+                            source: raw.clone(),
+                            entry: err.path().map(|p| p.to_string_lossy().into_owned()),
+                            reason: format!("Could not read directory entry: {}", err),
+                        });
+                        continue;
+                    }
+                };
                 if !entry.file_type().is_file() {
                     continue;
                 }
@@ -563,8 +582,18 @@ pub fn collect_sources(
                 {
                     continue;
                 }
+                let size = match entry.metadata() {
+                    Ok(m) => m.len(),
+                    Err(err) => {
+                        scan_warnings.push(ScanWarning {
+                            source: raw.clone(),
+                            entry: Some(full_path.to_string_lossy().into_owned()),
+                            reason: format!("Could not read file metadata: {}", err),
+                        });
+                        continue;
+                    }
+                };
                 let logical_path = normalize_logical_path(rel, root_name);
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 entries.push(ArchiveEntry {
                     logical_path,
                     size,
@@ -582,7 +611,14 @@ pub fn collect_sources(
             for i in 0..archive.len() {
                 let zf = match archive.by_index(i) {
                     Ok(f) => f,
-                    Err(_) => continue,
+                    Err(err) => {
+                        scan_warnings.push(ScanWarning {
+                            source: raw.clone(),
+                            entry: Some(format!("ZIP entry #{}", i)),
+                            reason: format!("Could not read ZIP entry: {}", err),
+                        });
+                        continue;
+                    }
                 };
                 if zf.is_dir() {
                     continue;
@@ -633,7 +669,14 @@ pub fn collect_sources(
 
                 let raw_path = match tar_entry.path() {
                     Ok(p) => p.into_owned(),
-                    Err(_) => continue,
+                    Err(err) => {
+                        scan_warnings.push(ScanWarning {
+                            source: raw.clone(),
+                            entry: Some(format!("TGZ entry #{}", entry_index)),
+                            reason: format!("Could not read TGZ entry path: {}", err),
+                        });
+                        continue;
+                    }
                 };
                 let Some(safe_rel) = sanitize_tar_path(&raw_path) else {
                     continue;
@@ -647,10 +690,43 @@ pub fn collect_sources(
 
                 let mut precomputed_hash: Option<[u8; 32]> = None;
 
-                if is_json_path(&logical_path) && size <= MAX_PRELOADED_JSON_BYTES {
-                    let mut text = String::new();
-                    if tar_entry.read_to_string(&mut text).is_ok() {
-                        preloaded_jsons.insert(logical_path.clone(), text);
+                if is_json_path(&logical_path) {
+                    if size > MAX_PRELOADED_JSON_BYTES {
+                        scan_warnings.push(ScanWarning {
+                            source: raw.clone(),
+                            entry: Some(entry_name.clone()),
+                            reason: format!(
+                                "JSON sidecar exceeds 2 MB preload cap ({} bytes)",
+                                size
+                            ),
+                        });
+                    } else if preloaded_json_bytes.saturating_add(size)
+                        > MAX_TOTAL_PRELOADED_JSON_BYTES
+                    {
+                        if !json_budget_warned {
+                            json_budget_warned = true;
+                            scan_warnings.push(ScanWarning {
+                                source: raw.clone(),
+                                entry: Some(entry_name.clone()),
+                                reason: "TGZ JSON sidecar memory budget (128 MB) reached; additional TGZ sidecars were not preloaded. Extract the .tgz archive if needed.".into(),
+                            });
+                        }
+                    } else {
+                        let mut text = String::new();
+                        match tar_entry.read_to_string(&mut text) {
+                            Ok(_) => {
+                                preloaded_json_bytes =
+                                    preloaded_json_bytes.saturating_add(text.len() as u64);
+                                preloaded_jsons.insert(logical_path.clone(), text);
+                            }
+                            Err(err) => {
+                                scan_warnings.push(ScanWarning {
+                                    source: raw.clone(),
+                                    entry: Some(entry_name.clone()),
+                                    reason: format!("Could not read TGZ JSON sidecar: {}", err),
+                                });
+                            }
+                        }
                     }
                 } else if is_media_path(&logical_path) && (compute_audits || compute_tgz_hashes) {
                     if size == 0 {
@@ -770,6 +846,7 @@ pub fn collect_sources(
         source_mode,
         preloaded_jsons,
         tgz_audits,
+        scan_warnings,
     })
 }
 

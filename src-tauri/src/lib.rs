@@ -37,6 +37,9 @@ async fn check_preflight(
     output_path: String,
     decisions: Option<ReviewDecisions>,
 ) -> Result<PreflightInfo, String> {
+    if let Some(ref d) = decisions {
+        d.validate()?;
+    }
     let sources = source_paths.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
         processor::check_preflight(Some(&app), &sources, &output_path, decisions.as_ref())
@@ -60,6 +63,8 @@ async fn start_export(
         (_, Some(single)) if !single.trim().is_empty() => vec![single],
         _ => return Err("No source folder or archive provided.".into()),
     };
+
+    decisions.validate()?;
 
     let should_resume = resume.unwrap_or(false);
     let (cancel_token, session_guard) = cancel_state.begin_session()?;

@@ -270,5 +270,6 @@ pub fn scan_sources(paths: &[String]) -> Result<ScanSummary, String> {
         corrupted_files,
         suspicious_date_files,
         wrong_extension_files,
+        scan_warnings: collected.scan_warnings,
     })
 }

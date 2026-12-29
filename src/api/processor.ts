@@ -3,7 +3,7 @@ import type {
   ExportDecisionsPayload,
   PreflightInfo,
   ProcessReport,
-} from "../store/useWorkspaceStore";
+} from "../contracts";
 
 export interface CheckPreflightArgs {
   sourcePaths: string[];

@@ -152,6 +152,7 @@ export function ReportsScreen() {
   const resumedCount = processReport.resumedCount ?? 0;
   const totalInLibrary = processReport.exportedCount + resumedCount;
   const hardlinksCreated = processReport.hardlinksCreated ?? 0;
+  const albumCopiesFallback = processReport.albumCopiesFallback ?? 0;
 
   const headline = processReport.cancelled
     ? "Paused"
@@ -195,6 +196,16 @@ export function ReportsScreen() {
           {
             label: "Album links",
             value: hardlinksCreated,
+            note: "Zero extra disk space (hardlinked).",
+          },
+        ]
+      : []),
+    ...(albumCopiesFallback > 0
+      ? [
+          {
+            label: "Album copies (fallback)",
+            value: albumCopiesFallback,
+            note: "Destination filesystem did not support hardlinks; copied instead.",
           },
         ]
       : []),
@@ -361,7 +372,11 @@ export function ReportsScreen() {
         {/* Stats */}
         <StatRow
           className={
-            hardlinksCreated > 0 ? "lg:grid-cols-4" : "lg:grid-cols-3"
+            statItems.length >= 5
+              ? "lg:grid-cols-5"
+              : statItems.length === 4
+              ? "lg:grid-cols-4"
+              : "lg:grid-cols-3"
           }
           items={statItems}
         />

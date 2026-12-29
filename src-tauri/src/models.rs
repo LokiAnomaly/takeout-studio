@@ -22,6 +22,14 @@ fn default_timezone_mode() -> String {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ScanWarning {
+    pub source: String,
+    pub entry: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScanSummary {
     pub source_path: String,
     pub source_paths: Vec<String>,
@@ -50,6 +58,7 @@ pub struct ScanSummary {
     pub corrupted_files: Vec<String>,
     pub suspicious_date_files: Vec<String>,
     pub wrong_extension_files: Vec<String>,
+    pub scan_warnings: Vec<ScanWarning>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,6 +85,56 @@ pub struct ReviewDecisions {
     pub suspicious_date_rule: String,
     #[serde(default = "default_timezone_mode")]
     pub timezone_mode: String,
+}
+
+impl ReviewDecisions {
+    /// Validates all constrained choice fields at the backend command boundary
+    /// so invalid strings cannot silently fall through into export logic or config hashes.
+    pub fn validate(&self) -> Result<(), String> {
+        if !matches!(
+            self.missing_date_rule.as_str(),
+            "parse_filename" | "use_folder_year" | "keep_as_is" | "skip"
+        ) {
+            return Err(format!(
+                "Invalid missingDateRule: '{}'",
+                self.missing_date_rule
+            ));
+        }
+        if !matches!(self.duplicate_rule.as_str(), "keep_first" | "keep_all") {
+            return Err(format!("Invalid duplicateRule: '{}'", self.duplicate_rule));
+        }
+        if !matches!(self.ambiguous_rule.as_str(), "skip" | "use_first_match") {
+            return Err(format!("Invalid ambiguousRule: '{}'", self.ambiguous_rule));
+        }
+        if !matches!(
+            self.output_mode.as_str(),
+            "preserve" | "year_month" | "flat"
+        ) {
+            return Err(format!("Invalid outputMode: '{}'", self.output_mode));
+        }
+        if !matches!(
+            self.album_mode.as_str(),
+            "keep_separate" | "hardlink" | "merge" | "skip_albums"
+        ) {
+            return Err(format!("Invalid albumMode: '{}'", self.album_mode));
+        }
+        if !matches!(
+            self.suspicious_date_rule.as_str(),
+            "keep_as_is" | "fallback_filename" | "write_anyway"
+        ) {
+            return Err(format!(
+                "Invalid suspiciousDateRule: '{}'",
+                self.suspicious_date_rule
+            ));
+        }
+        if !matches!(
+            self.timezone_mode.as_str(),
+            "gps_then_local" | "local" | "utc"
+        ) {
+            return Err(format!("Invalid timezoneMode: '{}'", self.timezone_mode));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,6 +184,7 @@ pub struct ProcessReport {
     pub metadata_written: u64,
     pub skipped_count: u64,
     pub hardlinks_created: u64,
+    pub album_copies_fallback: u64,
     pub resumed_count: u64,
     pub cancelled: bool,
     pub errors: Vec<ProcessErrorItem>,
