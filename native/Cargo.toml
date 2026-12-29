@@ -2,10 +2,11 @@
 name = "takeout-studio-native"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [dependencies]
-slint = { version = "=1.19.1", features = ["raw-window-handle-06"] }
+# Skia rasterises text with DirectWrite on Windows, which is sharper than the default renderer.
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-default", "renderer-skia-opengl", "accessibility", "compat-1-2", "raw-window-handle-06"] }
 tauri = { path = "tauri-stub" }
 sysinfo = "0.40.5"
 include_dir = "0.7"

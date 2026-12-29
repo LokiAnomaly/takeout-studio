@@ -463,6 +463,7 @@ Contributions, bug reports, and feature suggestions are welcome:
 ### License
 
 - **Takeout Studio source code:** Licensed under the [MIT License](LICENSE).
+- **Slint GUI port (`native/`):** By Loki Δ∇∆ ([LokiAnomaly](https://github.com/LokiAnomaly/takeout-studio)), licensed under [GPL-3.0-or-later](native/LICENSE). It compiles the MIT-licensed engine from `src-tauri/`.
 - **Bundled ExifTool (Windows & macOS):** Release builds bundle [ExifTool](https://exiftool.org/) by Phil Harvey, dual-licensed under the GNU GPL (v1 or later) and the Artistic License (same terms as Perl). See `src-tauri/resources/THIRD-PARTY-LICENSES.txt` for details.
 
 ### Author & Acknowledgements

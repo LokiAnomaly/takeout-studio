@@ -17,15 +17,21 @@ jobs:
     defaults:
       run:
         working-directory: native
-    env:
-      # Link the C runtime statically, so the exe needs no VC++ redistributable.
-      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update && rustup default stable
       - run: cargo build --release --locked
+      # Skia has no prebuilt static-CRT binaries, so ship the VC++ runtime beside the exe.
+      - name: Collect files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/takeout-studio-native.exe, LICENSE dist
+          foreach ($dll in "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll") {
+            Copy-Item "$env:SystemRoot\System32\$dll" dist
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: takeout-studio-native-windows
-          path: native/target/release/takeout-studio-native.exe
+          path: native/dist
           if-no-files-found: error

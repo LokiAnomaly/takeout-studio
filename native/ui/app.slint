@@ -1,4 +1,7 @@
-import { Button, Palette, ProgressIndicator, ComboBox, Switch, ListView, ScrollView, AboutSlint } from "std-widgets.slint";
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Loki Δ∇∆ (LokiAnomaly)
+
+import { Button, Palette, ProgressIndicator, ComboBox, Switch, ListView, ScrollView } from "std-widgets.slint";
 
 export struct Stat { label: string, value: string }
 
@@ -90,14 +93,11 @@ export component App inherits Window {
     callback open-output();
     callback pick-folder();
     callback pick-archives();
+    callback open-project();
+    in property <string> version;
     in property <string> needed;
-    background: mica ? transparent : Palette.background;
-
-    // A neutral layer over Mica keeps the wallpaper tint subtle.
-    Rectangle {
-        background: Palette.color-scheme == ColorScheme.dark ? #202020 : #f3f3f3;
-        opacity: mica ? 0.85 : 1;
-    }
+    // Nothing is painted over Mica; the solid colour is only for systems without it.
+    background: mica ? transparent : Palette.color-scheme == ColorScheme.dark ? #202020 : #f3f3f3;
 
     HorizontalLayout {
         VerticalLayout {
@@ -182,8 +182,34 @@ export component App inherits Window {
         }
         if page == 4: Page {
             title: "About";
-            Card { Row { title: "Takeout Studio"; note: "A native Slint interface for Takeout Studio by nuweshhh (MIT). Metadata is written by ExifTool."; } }
-            AboutSlint { }
+            Card {
+                Row {
+                    title: "Takeout Studio " + version;
+                    note: "Restores dates and metadata to a Google Photos Takeout. Metadata is written by ExifTool.";
+                }
+            }
+            Card {
+                Row {
+                    title: "Slint GUI port by Loki Δ∇∆ (LokiAnomaly)";
+                    note: "Open source (GPL-3.0-or-later).";
+                }
+            }
+            Card {
+                Row {
+                    title: "Original Takeout Studio by nuweshhh";
+                    note: "Engine and original app, MIT License.";
+                }
+            }
+            Card {
+                Row { title: "Project"; note: "Source code, releases and issue tracker"; }
+                HorizontalLayout {
+                    alignment: start;
+                    padding-left: 16px;
+                    padding-bottom: 16px;
+                    Button { text: "github.com/LokiAnomaly/takeout-studio"; primary: true; clicked => { open-project(); } }
+                }
+            }
+            Card { Row { title: "#MadeWithSlint"; note: "User interface built with Slint (slint.dev)."; } }
         }
     }
 }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Loki Δ∇∆ (LokiAnomaly)
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(dead_code)]
 // The engine is compiled straight from the Tauri crate, unchanged.
@@ -70,7 +72,13 @@ fn decisions(app: &App) -> models::ReviewDecisions {
 fn main() -> Result<(), slint::PlatformError> {
     #[cfg(windows)]
     let exiftool_error = setup_exiftool().err();
+    // OpenGL keeps the window's alpha channel, which Mica needs.
+    slint::BackendSelector::new().renderer_name("skia-opengl".into()).select()?;
     let app = App::new()?;
+    app.set_version(env!("CARGO_PKG_VERSION").into());
+    app.on_open_project(|| {
+        let _ = std::process::Command::new("explorer").arg("https://github.com/LokiAnomaly/takeout-studio").spawn();
+    });
     #[cfg(windows)]
     if let Some(e) = exiftool_error {
         app.set_export_note(format!("Could not unpack ExifTool: {e}").into());
