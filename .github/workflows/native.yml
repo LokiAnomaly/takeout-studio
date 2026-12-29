@@ -37,6 +37,9 @@ jobs:
           & "$llvm\bin\clang-cl.exe" --version
           "LLVM_HOME=$llvm" >> $env:GITHUB_ENV
           "LIBCLANG_PATH=$llvm\bin" >> $env:GITHUB_ENV
+          # bindgen asks a clang.exe for the header paths. Without this it finds the older one on PATH,
+          # whose headers do not match libclang (undeclared identifier '__builtin_ia32_sqrtss').
+          "CLANG_PATH=$llvm\bin\clang.exe" >> $env:GITHUB_ENV
           # Some of Skia's source files exceed the default Windows path limit.
           git config --global core.longpaths true
       - uses: actions/cache@v4

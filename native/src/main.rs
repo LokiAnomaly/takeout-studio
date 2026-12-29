@@ -65,7 +65,7 @@ fn decisions(app: &App) -> models::ReviewDecisions {
         fix_wrong_extensions: app.get_fix_extensions(),
         skip_corrupted: app.get_skip_corrupted(),
         suspicious_date_rule: "keep_as_is".into(),
-        timezone_mode: "gps_then_local".into(),
+        timezone_mode: pick(app.get_timezone_mode(), &["gps_then_local", "local", "utc"]),
     }
 }
 
@@ -105,19 +105,15 @@ fn main() -> Result<(), slint::PlatformError> {
     app.on_pick_output(move || {
         let Some(app) = weak.upgrade() else { return };
         let Some(dir) = rfd::FileDialog::new().pick_folder() else { return };
-        let out = dir.display().to_string();
-        let info = processor::check_preflight(None, &src.borrow(), &out, Some(&decisions(&app)));
-        let mut note = format!("{} free.", human(info.available_bytes));
-        if !info.exiftool_available {
-            note.push_str(" ExifTool was not found.");
+        app.set_output(dir.display().to_string().into());
+        preflight(&app, &src.borrow());
+    });
+    let (weak, src) = (app.as_weak(), sources.clone());
+    app.on_settings_changed(move || {
+        let Some(app) = weak.upgrade() else { return };
+        if !app.get_output().is_empty() {
+            preflight(&app, &src.borrow());
         }
-        if let Some(e) = &info.overlap_error {
-            note = e.clone();
-        }
-        app.set_can_resume(info.checkpoint.is_some());
-        app.set_output_ok(info.overlap_error.is_none() && info.exiftool_available);
-        app.set_output(out.into());
-        app.set_export_note(note.into());
     });
     let (weak, src, token) = (app.as_weak(), sources.clone(), cancel.clone());
     app.on_start_export(move || {
@@ -174,6 +170,27 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     slint::run_event_loop()
+}
+
+/// Checks the destination against the current sources and settings.
+fn preflight(app: &App, sources: &[String]) {
+    let out = app.get_output().to_string();
+    let info = processor::check_preflight(None, sources, &out, Some(&decisions(app)));
+    let mut note = format!("{} free.", human(info.available_bytes));
+    if !info.exiftool_available {
+        note.push_str(" ExifTool was not found.");
+    }
+    if let Some(e) = &info.overlap_error {
+        note = e.clone();
+    }
+    // The engine refuses to resume an export that was started with other settings.
+    let matches = info.checkpoint.as_ref().is_some_and(|c| c.config_matches);
+    if info.checkpoint.is_some() && !matches {
+        note.push_str(" An earlier export here used different settings, so it cannot be resumed.");
+    }
+    app.set_can_resume(matches);
+    app.set_output_ok(info.overlap_error.is_none() && info.exiftool_available);
+    app.set_export_note(note.into());
 }
 
 /// Binary units, as Windows Explorer shows them.

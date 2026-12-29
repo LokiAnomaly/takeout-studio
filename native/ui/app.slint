@@ -28,6 +28,51 @@ component Row inherits HorizontalLayout {
     @children
 }
 
+// A radio option with a short explanation, as in the original app.
+component Choice inherits Rectangle {
+    border-radius: 7px;
+    in property <string> title;
+    in property <string> note;
+    in property <bool> selected;
+    callback chosen();
+    background: selected ? Palette.foreground.with-alpha(7%) : touch.has-hover || focus.has-focus ? Palette.foreground.with-alpha(4%) : transparent;
+    accessible-role: button;
+    accessible-label: title + ". " + note;
+    accessible-checkable: true;
+    accessible-checked: selected;
+    accessible-action-default => { chosen(); }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == " " || event.text == "\n" { root.chosen(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea { clicked => { root.chosen(); } }
+    HorizontalLayout {
+        padding: 10px;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: start;
+            padding-top: 2px;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                border-width: root.selected ? 5px : 1px;
+                border-color: root.selected ? Palette.accent-background : Palette.foreground.with-alpha(50%);
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text { text: root.title; font-weight: 600; wrap: word-wrap; }
+            Text { text: root.note; font-size: 12px; opacity: 0.65; wrap: word-wrap; }
+        }
+    }
+}
+
 component Page inherits ScrollView {
     in property <string> title;
     VerticalLayout {
@@ -42,15 +87,17 @@ component Page inherits ScrollView {
 component Option inherits Row {
     in property <[string]> model;
     in-out property <int> index;
+    callback changed();
     VerticalLayout {
         alignment: center;
-        ComboBox { width: 220px; model: root.model; current-index <=> root.index; }
+        ComboBox { width: 220px; model: root.model; current-index <=> root.index; selected => { root.changed(); } }
     }
 }
 
 component Toggle inherits Row {
     in-out property <bool> on;
-    Switch { text: ""; checked <=> root.on; }
+    callback changed();
+    Switch { text: ""; checked <=> root.on; toggled => { root.changed(); } }
 }
 
 export component App inherits Window {
@@ -72,6 +119,9 @@ export component App inherits Window {
     in-out property <int> ambiguous-rule;
     in-out property <int> output-mode;
     in-out property <int> album-mode;
+    in-out property <int> timezone-mode;
+    // Lets the backend re-check whether an earlier export can still be resumed.
+    callback settings-changed();
     in-out property <bool> skip-trash: true;
     in-out property <bool> favorites: true;
     in-out property <bool> people: true;
@@ -139,19 +189,28 @@ export component App inherits Window {
         }
         if page == 1: Page {
             title: "Review";
+            Text { text: "Timezone conversion"; font-size: 18px; font-weight: 600; }
+            Text { text: "Google Takeout stores timestamps in UTC. Choose how local capture times and EXIF timezone offsets are written to exported photos and videos."; wrap: word-wrap; opacity: 0.75; }
             Card {
-                Option { title: "Missing dates"; model: ["Read from filename", "Use folder year", "Skip"]; index <=> missing-rule; }
-                Option { title: "Duplicates"; model: ["Keep first", "Keep all"]; index <=> duplicate-rule; }
-                Option { title: "Ambiguous matches"; model: ["Skip", "Use first match"]; index <=> ambiguous-rule; }
-                Option { title: "Folder layout"; model: ["Preserve", "Year and month", "Flat"]; index <=> output-mode; }
-                Option { title: "Albums"; model: ["Keep separate", "Hardlink", "Merge", "Skip albums"]; index <=> album-mode; }
+                for choice[i] in [
+                    { title: "GPS → Local fallback (recommended)", note: "Uses offline GPS timezone lookup with historical DST, falling back to this computer's local timezone." },
+                    { title: "System local timezone", note: "Converts all Takeout UTC timestamps to this computer's local timezone." },
+                    { title: "Keep raw UTC (+00:00)", note: "Writes UTC timestamps directly without shifting to local time." },
+                ]: Choice { title: choice.title; note: choice.note; selected: timezone-mode == i; chosen => { timezone-mode = i; settings-changed(); } }
+            }
+            Text { text: "Findings and metadata"; font-size: 18px; font-weight: 600; }
+            Card {
+                Option { title: "Missing dates"; model: ["Read from filename", "Use folder year", "Skip"]; index <=> missing-rule; changed => { settings-changed(); } }
+                Option { title: "Duplicates"; model: ["Keep first", "Keep all"]; index <=> duplicate-rule; changed => { settings-changed(); } }
+                Option { title: "Ambiguous matches"; model: ["Skip", "Use first match"]; index <=> ambiguous-rule; changed => { settings-changed(); } }
+                Option { title: "Albums"; model: ["Keep separate", "Hardlink", "Merge", "Skip albums"]; index <=> album-mode; changed => { settings-changed(); } }
             }
             Card {
-                Toggle { title: "Skip trash"; on <=> skip-trash; }
-                Toggle { title: "Write favorites"; on <=> favorites; }
-                Toggle { title: "Write people tags"; on <=> people; }
-                Toggle { title: "Fix wrong extensions"; on <=> fix-extensions; }
-                Toggle { title: "Skip corrupted files"; on <=> skip-corrupted; }
+                Toggle { title: "Skip trash"; on <=> skip-trash; changed => { settings-changed(); } }
+                Toggle { title: "Write favorites"; on <=> favorites; changed => { settings-changed(); } }
+                Toggle { title: "Write people tags"; on <=> people; changed => { settings-changed(); } }
+                Toggle { title: "Fix wrong extensions"; on <=> fix-extensions; changed => { settings-changed(); } }
+                Toggle { title: "Skip corrupted files"; on <=> skip-corrupted; changed => { settings-changed(); } }
             }
         }
         if page == 2: Page {
@@ -165,6 +224,14 @@ export component App inherits Window {
                 if has-result: Row { title: "Space needed"; note: needed; }
                 if export-note != "": Row { title: "Destination drive"; note: export-note; }
                 if can-resume: Toggle { title: "Resume the previous export"; on <=> resume; }
+            }
+            Text { text: "Folder structure"; font-size: 18px; font-weight: 600; }
+            Card {
+                for choice[i] in [
+                    { title: "Preserve Takeout folders", note: "Keep the original Google Takeout folder structure intact." },
+                    { title: "Organize by YYYY/MM", note: "Sort chronologically into Year/Month folders plus Unknown Date/." },
+                    { title: "Flat export", note: "Place all media into one folder with collision-safe renaming." },
+                ]: Choice { title: choice.title; note: choice.note; selected: output-mode == i; chosen => { if !exporting { output-mode = i; settings-changed(); } } }
             }
             HorizontalLayout {
                 alignment: start;
