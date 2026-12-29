@@ -1,0 +1,64 @@
+import { Button, Palette, ProgressIndicator } from "std-widgets.slint";
+
+export struct Stat { label: string, value: string }
+
+export component App inherits Window {
+    title: "Takeout Studio";
+    preferred-width: 960px;
+    preferred-height: 660px;
+    min-width: 720px;
+    min-height: 500px;
+    default-font-family: "Segoe UI Variable";
+    in property <bool> mica;
+    in property <bool> busy;
+    in property <bool> has-result;
+    in property <string> status: "Choose your Takeout folder or archives.";
+    in property <[Stat]> stats;
+    callback pick-folder();
+    callback pick-archives();
+    background: mica ? transparent : Palette.background;
+
+    HorizontalLayout {
+        VerticalLayout {
+            width: 200px;
+            padding: 8px;
+            alignment: start;
+            // Only Import is built in this prototype.
+            Rectangle {
+                height: 36px;
+                border-radius: 4px;
+                background: Palette.foreground.with-alpha(8%);
+                Rectangle { x: 0; width: 3px; height: 16px; border-radius: 2px; background: Palette.accent-background; }
+                Text { x: 14px; height: parent.height; text: "Import"; vertical-alignment: center; }
+            }
+        }
+        VerticalLayout {
+            padding: 24px;
+            spacing: 16px;
+            alignment: start;
+            Text { text: "Import"; font-size: 28px; font-weight: 600; }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Button { text: "Choose folder"; primary: true; enabled: !busy; clicked => { pick-folder(); } }
+                Button { text: "Choose archives"; enabled: !busy; clicked => { pick-archives(); } }
+            }
+            Text { text: status; wrap: word-wrap; }
+            if busy: ProgressIndicator { indeterminate: true; }
+            if has-result: VerticalLayout {
+                spacing: 4px;
+                for stat in stats: Rectangle {
+                    height: 44px;
+                    border-radius: 6px;
+                    background: Palette.foreground.with-alpha(5%);
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        Text { text: stat.label; vertical-alignment: center; }
+                        Text { text: stat.value; font-weight: 600; horizontal-alignment: right; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
+    }
+}

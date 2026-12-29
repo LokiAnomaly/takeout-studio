@@ -1,0 +1,31 @@
+[package]
+name = "takeout-studio-native"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+slint = { version = "1", features = ["raw-window-handle-06"] }
+rfd = "0.15"
+# engine dependencies, matching ../src-tauri
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jwalk = "0.9.0"
+rayon = "1.12.0"
+blake3 = "1.8.9"
+sha2 = "0.10"
+chrono = "0.4"
+chrono-tz = "0.10"
+tzf-rs = { version = "2", default-features = false, features = ["bundled"] }
+regex = "1"
+kamadak-exif = "0.5"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
+tar = "0.4"
+infer = "0.16"
+
+[target.'cfg(windows)'.dependencies]
+window-vibrancy = "0.6"
+
+[build-dependencies]
+slint-build = "1"
