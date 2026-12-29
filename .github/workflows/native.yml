@@ -26,6 +26,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable --no-self-update && rustup default stable
+      # Skia is built with Clang. Use the one bundled with Visual Studio, which matches its C++ headers.
+      # The image's standalone LLVM can be too old for them (error STL1000).
+      - name: Select compiler for Skia
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $llvm = "$vs\VC\Tools\Llvm\x64"
+          if (-not (Test-Path "$llvm\bin\clang-cl.exe")) { throw "Visual Studio's Clang was not found at $llvm" }
+          & "$llvm\bin\clang-cl.exe" --version
+          "LLVM_HOME=$llvm" >> $env:GITHUB_ENV
+          "LIBCLANG_PATH=$llvm\bin" >> $env:GITHUB_ENV
+          # Some of Skia's source files exceed the default Windows path limit.
+          git config --global core.longpaths true
       - uses: actions/cache@v4
         with:
           path: |
