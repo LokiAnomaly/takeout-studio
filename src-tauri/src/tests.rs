@@ -1,7 +1,9 @@
 use crate::archive;
+use crate::checkpoint::{self, CheckpointWriter};
 use crate::dates;
 use crate::matcher::{self, DetailedMatch};
-use crate::processor;
+use crate::models::{ProcessProgress, ReviewDecisions};
+use crate::processor::{self, CancelToken, ExportCancelState, ProgressSink};
 use crate::scanner;
 use crate::timezone;
 use crate::updater;
@@ -9,23 +11,51 @@ use chrono::{DateTime, Datelike, Timelike};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 #[cfg(target_os = "macos")]
 use std::time::UNIX_EPOCH;
 use tar::{Builder as TarBuilder, Header as TarHeader};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
-fn sample_jpeg_bytes(seed: u8) -> Vec<u8> {
-    let mut data = vec![
-        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00,
-        0x01, 0x00, 0x01, 0x00, 0x00,
-    ];
-    data.push(seed);
-    data.extend_from_slice(&[0xFF, 0xD9]);
-    data
+/// Generates a minimal spec-valid 1x1 grayscale JPEG with a unique COM marker byte
+/// so `infer`, `kamadak-exif`, and real `ExifTool` all accept and write metadata to it.
+fn valid_jpeg_bytes(seed: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(160);
+    // SOI
+    out.extend_from_slice(&[0xFF, 0xD8]);
+    // APP0 JFIF (16 bytes)
+    out.extend_from_slice(&[
+        0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x01, 0x00, 0x48, 0x00,
+        0x48, 0x00, 0x00,
+    ]);
+    // COM unique seed (3 bytes: len=3 + 1 payload byte)
+    out.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x03, seed]);
+    // DQT (67 bytes: 2 len + 1 PqTq + 64 table bytes)
+    out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+    out.extend_from_slice(&[0x08; 64]);
+    // SOF0 1x1 grayscale (11 bytes)
+    out.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+    ]);
+    // DHT DC table 0 (20 bytes)
+    out.extend_from_slice(&[
+        0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    // DHT AC table 0 (20 bytes)
+    out.extend_from_slice(&[
+        0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    // SOS (8 bytes) + minimal 1x1 entropy data + EOI
+    out.extend_from_slice(&[
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x00, 0xFF, 0xD9,
+    ]);
+    out
 }
 
 fn sample_jpeg_with_exif_datetime() -> Vec<u8> {
@@ -52,6 +82,55 @@ fn append_tar_bytes<W: Write>(tar: &mut TarBuilder<W>, path: &str, data: &[u8]) 
     header.set_mode(0o644);
     header.set_cksum();
     tar.append_data(&mut header, path, data).unwrap();
+}
+
+fn default_test_decisions() -> ReviewDecisions {
+    ReviewDecisions {
+        missing_date_rule: "parse_filename".into(),
+        duplicate_rule: "keep_first".into(),
+        ambiguous_rule: "skip".into(),
+        skip_trash: true,
+        write_favorites: true,
+        write_people_tags: true,
+        output_mode: "year_month".into(),
+        album_mode: "hardlink".into(),
+        fix_wrong_extensions: true,
+        skip_corrupted: true,
+        suspicious_date_rule: "keep_as_is".into(),
+        timezone_mode: "gps_then_local".into(),
+    }
+}
+
+struct RecordingSink {
+    events: Mutex<Vec<ProcessProgress>>,
+    cancel_on_stage: Option<(String, CancelToken)>,
+}
+
+impl RecordingSink {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+            cancel_on_stage: None,
+        }
+    }
+
+    fn cancelling_on_stage(stage: &str, token: CancelToken) -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+            cancel_on_stage: Some((stage.to_string(), token)),
+        }
+    }
+}
+
+impl ProgressSink for RecordingSink {
+    fn emit(&self, progress: ProcessProgress) {
+        if let Some((ref target_stage, ref token)) = self.cancel_on_stage {
+            if progress.stage == *target_stage {
+                token.cancel();
+            }
+        }
+        self.events.lock().unwrap().push(progress);
+    }
 }
 
 #[test]
@@ -230,7 +309,7 @@ fn smart_exif_skip_matches_intact_exif_and_rejects_mismatches() {
 #[test]
 fn detects_mismatched_magic_byte_extensions() {
     let png = sample_png_bytes();
-    let jpg = sample_jpeg_bytes(1);
+    let jpg = valid_jpeg_bytes(1);
 
     assert_eq!(
         archive::detect_wrong_extension(Path::new("photo.jpg"), &png),
@@ -260,7 +339,7 @@ fn scans_multiple_zips_with_cross_zip_matching_dedup_and_health_audit() {
     let zip1_path = temp_dir.join("takeout-001.zip");
     let zip2_path = temp_dir.join("takeout-002.zip");
 
-    let photo_bytes = sample_jpeg_bytes(42);
+    let photo_bytes = valid_jpeg_bytes(42);
     let png_disguised_bytes = sample_png_bytes();
     let opts = SimpleFileOptions::default();
 
@@ -276,7 +355,7 @@ fn scans_multiple_zips_with_cross_zip_matching_dedup_and_health_audit() {
         z1.write_all(&png_disguised_bytes).unwrap();
         z1.start_file("Takeout/Google Photos/Trash/DELETED.jpg", opts)
             .unwrap();
-        z1.write_all(&sample_jpeg_bytes(99)).unwrap();
+        z1.write_all(&valid_jpeg_bytes(99)).unwrap();
         z1.finish().unwrap();
     }
 
@@ -330,7 +409,7 @@ fn scans_tgz_and_creates_album_hardlink() {
 
     let tgz1 = temp_dir.join("takeout-001.tgz");
     let tgz2 = temp_dir.join("takeout-002.tar.gz");
-    let photo_bytes = sample_jpeg_bytes(77);
+    let photo_bytes = valid_jpeg_bytes(77);
 
     {
         let gz = GzEncoder::new(File::create(&tgz1).unwrap(), Compression::fast());
@@ -377,7 +456,6 @@ fn scans_tgz_and_creates_album_hardlink() {
     assert_eq!(summary.possible_duplicates, 1);
     assert_eq!(summary.wrong_extensions_found, 1);
 
-    // Verify album hardlink helper
     let primary = temp_dir.join("primary.jpg");
     let album_link = temp_dir.join("album_link.jpg");
     fs::write(&primary, &photo_bytes).unwrap();
@@ -389,10 +467,6 @@ fn scans_tgz_and_creates_album_hardlink() {
 
 #[test]
 fn checkpoint_recovers_from_truncated_crash_line_size_mismatch_and_config_changes() {
-    use crate::checkpoint::{self, CheckpointWriter};
-    use crate::models::ReviewDecisions;
-    use std::fs::OpenOptions;
-
     let temp_dir =
         std::env::temp_dir().join(format!("takeout_studio_ckpt_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
@@ -405,20 +479,7 @@ fn checkpoint_recovers_from_truncated_crash_line_size_mismatch_and_config_change
     fs::write(&deleted_later, b"temp").unwrap();
     fs::write(&truncated_later, b"full-exported-content").unwrap();
 
-    let decisions = ReviewDecisions {
-        missing_date_rule: "parse_filename".into(),
-        duplicate_rule: "keep_first".into(),
-        ambiguous_rule: "skip".into(),
-        skip_trash: true,
-        write_favorites: true,
-        write_people_tags: true,
-        output_mode: "year_month".into(),
-        album_mode: "hardlink".into(),
-        fix_wrong_extensions: true,
-        skip_corrupted: true,
-        suspicious_date_rule: "keep_as_is".into(),
-        timezone_mode: "gps_then_local".into(),
-    };
+    let decisions = default_test_decisions();
 
     let hash = checkpoint::compute_config_hash(&decisions);
     {
@@ -486,7 +547,7 @@ fn ignores_macos_metadata_artifacts_in_folders_and_zips() {
     let photos_dir = temp_dir.join("Takeout/Google Photos/Photos from 2024");
     fs::create_dir_all(&photos_dir).unwrap();
 
-    fs::write(photos_dir.join("IMG_0001.jpg"), sample_jpeg_bytes(7)).unwrap();
+    fs::write(photos_dir.join("IMG_0001.jpg"), valid_jpeg_bytes(7)).unwrap();
     fs::write(
         photos_dir.join("IMG_0001.jpg.supplemental-metadata.json"),
         br#"{"photoTakenTime":{"timestamp":"1700000000"}}"#,
@@ -529,10 +590,7 @@ fn rejects_overlapping_source_and_destination_paths() {
 
     let src_str = src_dir.to_string_lossy().into_owned();
 
-    // Same directory -> blocked
     assert!(processor::validate_source_dest_overlap(&[src_str.clone()], &src_str).is_err());
-
-    // Destination inside source (even if not yet created on disk) -> blocked
     assert!(
         processor::validate_source_dest_overlap(
             &[src_str.clone()],
@@ -540,8 +598,6 @@ fn rejects_overlapping_source_and_destination_paths() {
         )
         .is_err()
     );
-
-    // Destination is parent of source directory -> blocked
     assert!(
         processor::validate_source_dest_overlap(
             &[src_str.clone()],
@@ -549,8 +605,6 @@ fn rejects_overlapping_source_and_destination_paths() {
         )
         .is_err()
     );
-
-    // Separate sibling directory -> allowed
     assert!(
         processor::validate_source_dest_overlap(
             &[src_str],
@@ -558,8 +612,6 @@ fn rejects_overlapping_source_and_destination_paths() {
         )
         .is_ok()
     );
-
-    // Archive file source exporting to sibling or parent folder -> allowed
     assert!(
         processor::validate_source_dest_overlap(
             &[zip_file.to_string_lossy().into_owned()],
@@ -606,14 +658,14 @@ fn rejects_control_chars_in_archive_paths_and_exiftool_args() {
 #[test]
 fn updater_enforces_trusted_hosts_and_parses_sha256sums() {
     let ok_gh = reqwest::Url::parse(
-        "https://github.com/nuweshhh/takeout-studio/releases/download/v0.5.3/app.exe",
+        "https://github.com/nuweshhh/takeout-studio/releases/download/v0.6.0/app.exe",
     )
     .unwrap();
     let ok_obj =
         reqwest::Url::parse("https://objects.githubusercontent.com/github-production-release/x")
             .unwrap();
     let bad_http = reqwest::Url::parse(
-        "http://github.com/nuweshhh/takeout-studio/releases/download/v0.5.3/app.exe",
+        "http://github.com/nuweshhh/takeout-studio/releases/download/v0.6.0/app.exe",
     )
     .unwrap();
     let bad_host = reqwest::Url::parse("https://evil.example.com/app.exe").unwrap();
@@ -624,19 +676,252 @@ fn updater_enforces_trusted_hosts_and_parses_sha256sums() {
     assert!(!updater::is_trusted_download_url(&bad_host));
 
     let sums = "\
-a3f5c8e90123456789abcdef0123456789abcdef0123456789abcdef01234567  Takeout.Studio_0.5.3_x64-setup.exe
-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *Takeout Studio_0.5.3_aarch64.dmg
+a3f5c8e90123456789abcdef0123456789abcdef0123456789abcdef01234567  Takeout.Studio_0.6.0_x64-setup.exe
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *Takeout Studio_0.6.0_aarch64.dmg
 ";
 
     assert_eq!(
-        updater::parse_expected_sha256(sums, "Takeout Studio_0.5.3_x64-setup.exe").as_deref(),
+        updater::parse_expected_sha256(sums, "Takeout Studio_0.6.0_x64-setup.exe").as_deref(),
         Some("a3f5c8e90123456789abcdef0123456789abcdef0123456789abcdef01234567")
     );
     assert_eq!(
-        updater::parse_expected_sha256(sums, "Takeout Studio_0.5.3_aarch64.dmg").as_deref(),
+        updater::parse_expected_sha256(sums, "Takeout Studio_0.6.0_aarch64.dmg").as_deref(),
         Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
     );
     assert!(updater::parse_expected_sha256(sums, "missing.deb").is_none());
+}
+
+#[test]
+fn export_cancel_state_isolates_sessions_and_clears_on_drop() {
+    let state = ExportCancelState::default();
+    assert!(!state.cancel_active());
+
+    let (token1, guard1) = state.begin_session();
+    assert!(!token1.is_cancelled());
+    assert!(state.cancel_active());
+    assert!(token1.is_cancelled());
+    drop(guard1);
+
+    // Dropping the session guard clears the active session
+    assert!(!state.cancel_active());
+
+    // Starting a new session produces a fresh, uncancelled token
+    let (token2, guard2) = state.begin_session();
+    assert!(!token2.is_cancelled());
+    assert!(token1.is_cancelled());
+    drop(guard2);
+    assert!(!state.cancel_active());
+}
+
+#[test]
+fn e2e_exports_mixed_sources_fixes_extensions_hardlinks_albums_and_writes_exif() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "takeout_studio_e2e_export_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    let src_folder = temp_dir.join("Takeout_Part1");
+    let photos_dir = src_folder.join("Takeout/Google Photos/Photos from 2023");
+    let trash_dir = src_folder.join("Takeout/Google Photos/Trash");
+    let zip_path = temp_dir.join("takeout-part2.zip");
+    let out_dir = temp_dir.join("Restored_Library");
+
+    fs::create_dir_all(&photos_dir).unwrap();
+    fs::create_dir_all(&trash_dir).unwrap();
+
+    let primary_photo = valid_jpeg_bytes(21);
+    fs::write(photos_dir.join("IMG_001.jpg"), &primary_photo).unwrap();
+    fs::write(
+        photos_dir.join("IMG_001.jpg.supplemental-metadata.json"),
+        br#"{"photoTakenTime":{"timestamp":"1700000000"},"geoData":{"latitude":22.5726,"longitude":88.3639},"description":"Kolkata sunset","favorited":true}"#,
+    )
+    .unwrap();
+
+    // PNG disguised as .jpg -> should be renamed to .png during export
+    fs::write(photos_dir.join("FAKE_PNG.jpg"), sample_png_bytes()).unwrap();
+    fs::write(
+        photos_dir.join("FAKE_PNG.jpg.json"),
+        br#"{"photoTakenTime":{"timestamp":"1700000000"}}"#,
+    )
+    .unwrap();
+
+    // 0-byte corrupted file + Trash item -> both skipped
+    fs::write(photos_dir.join("BROKEN.jpg"), b"").unwrap();
+    fs::write(trash_dir.join("DELETED.jpg"), valid_jpeg_bytes(99)).unwrap();
+
+    // Second source ZIP holds duplicate album copy -> should produce zero-space hardlink
+    {
+        let opts = SimpleFileOptions::default();
+        let mut z = ZipWriter::new(File::create(&zip_path).unwrap());
+        z.start_file("Takeout/Google Photos/Trip Album/IMG_001.jpg", opts)
+            .unwrap();
+        z.write_all(&primary_photo).unwrap();
+        z.finish().unwrap();
+    }
+
+    let sources = vec![
+        src_folder.to_string_lossy().into_owned(),
+        zip_path.to_string_lossy().into_owned(),
+    ];
+    let decisions = default_test_decisions();
+    let preflight = processor::check_preflight(None, &sources, &out_dir.to_string_lossy(), Some(&decisions));
+    assert!(preflight.overlap_error.is_none());
+
+    let sink = RecordingSink::new();
+    let cancel = CancelToken::new();
+
+    let report = processor::run_export_with_sink(
+        None,
+        &sink,
+        &cancel,
+        &sources,
+        &out_dir.to_string_lossy(),
+        &decisions,
+        false,
+    )
+    .expect("E2E export should succeed");
+
+    assert!(!report.cancelled);
+    assert!(report.errors.is_empty(), "Unexpected errors: {:?}", report.errors);
+    assert_eq!(report.exported_count, 2);
+    assert_eq!(report.hardlinks_created, 1);
+    assert_eq!(report.skipped_count, 3);
+    assert_eq!(report.resumed_count, 0);
+
+    // 1700000000 UTC in Kolkata (+05:30) = 2023-11-15 -> 2023/11/
+    let exported_jpg = out_dir.join("2023/11/IMG_001.jpg");
+    let album_link = out_dir.join("Albums/Trip Album/IMG_001.jpg");
+    let repaired_png = out_dir.join("2023/11/FAKE_PNG.png");
+
+    assert!(exported_jpg.is_file(), "Primary photo missing in YYYY/MM");
+    assert!(album_link.is_file(), "Album hardlink missing");
+    assert!(repaired_png.is_file(), "Wrong extension should be auto-repaired to .png");
+    assert!(!out_dir.join("2023/11/FAKE_PNG.jpg").exists());
+
+    // Checkpoint is removed automatically on clean completion
+    assert!(!checkpoint::checkpoint_path(&out_dir).exists());
+
+    // Progress sink captured completion
+    let events = sink.events.lock().unwrap();
+    assert!(events.iter().any(|e| (e.percent - 100.0).abs() < 0.2));
+
+    // When ExifTool is installed/bundled (Windows & macOS CI), verify real EXIF bytes were written
+    if preflight.exiftool_available {
+        assert!(
+            report.metadata_written >= 1,
+            "Expected ExifTool to embed metadata when available"
+        );
+        let written_bytes = fs::read(&exported_jpg).unwrap();
+        assert!(
+            dates::has_embedded_exif_date_from_bytes(&written_bytes),
+            "Exported JPEG should contain embedded EXIF DateTimeOriginal written by ExifTool"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn e2e_cancel_and_checkpoint_resume_completes_without_duplicates() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "takeout_studio_e2e_resume_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    let src_dir = temp_dir.join("Takeout_Src");
+    let photos_dir = src_dir.join("Takeout/Google Photos/Photos from 2023");
+    let out_dir = temp_dir.join("Restored_Out");
+    fs::create_dir_all(&photos_dir).unwrap();
+    fs::create_dir_all(out_dir.join("2023/11")).unwrap();
+
+    let mut file_sizes = Vec::new();
+    for i in 1..=4u8 {
+        let name = format!("IMG_{:02}.jpg", i);
+        let bytes = valid_jpeg_bytes(10 + i);
+        file_sizes.push((name.clone(), bytes.len() as u64, bytes.clone()));
+        fs::write(photos_dir.join(&name), &bytes).unwrap();
+        fs::write(
+            photos_dir.join(format!("{}.supplemental-metadata.json", name)),
+            br#"{"photoTakenTime":{"timestamp":"1700000000"}}"#,
+        )
+        .unwrap();
+    }
+
+    let sources = vec![src_dir.to_string_lossy().into_owned()];
+    let mut decisions = default_test_decisions();
+    decisions.timezone_mode = "utc".into();
+
+    // 1. Verify mid-pipeline cancellation exits cleanly with cancelled = true
+    let cancel_token = CancelToken::new();
+    let cancel_sink =
+        RecordingSink::cancelling_on_stage("Extracting & writing metadata", cancel_token.clone());
+    let cancelled_report = processor::run_export_with_sink(
+        None,
+        &cancel_sink,
+        &cancel_token,
+        &sources,
+        &out_dir.to_string_lossy(),
+        &decisions,
+        false,
+    )
+    .expect("Cancelled export should return cleanly");
+    assert!(cancelled_report.cancelled);
+
+    // 2. Seed a verified checkpoint representing 2 completed files from an interrupted run
+    let _ = fs::remove_dir_all(&out_dir);
+    fs::create_dir_all(out_dir.join("2023/11")).unwrap();
+
+    let config_hash = checkpoint::compute_config_hash(&decisions);
+    {
+        let writer = CheckpointWriter::open_with_seed(&out_dir, &config_hash, &[]).unwrap();
+        for (name, size, bytes) in &file_sizes[0..2] {
+            let dest = out_dir.join("2023/11").join(name);
+            fs::write(&dest, bytes).unwrap();
+            let key = checkpoint::entry_key(
+                &PathBuf::from("Takeout/Google Photos/Photos from 2023").join(name),
+                *size,
+            );
+            writer.record(&key, &out_dir, &dest, true, 0);
+        }
+        writer.flush_and_sync();
+    }
+
+    // Preflight detects the 2 verified files with matching settings
+    let preflight =
+        processor::check_preflight(None, &sources, &out_dir.to_string_lossy(), Some(&decisions));
+    let ckpt = preflight.checkpoint.expect("Checkpoint should be detected");
+    assert_eq!(ckpt.completed_count, 2);
+    assert!(ckpt.config_matches);
+
+    // 3. Resume export -> skips the 2 completed files, exports only the remaining 2, no `_1` duplicates
+    let resume_sink = RecordingSink::new();
+    let resume_cancel = CancelToken::new();
+    let resumed_report = processor::run_export_with_sink(
+        None,
+        &resume_sink,
+        &resume_cancel,
+        &sources,
+        &out_dir.to_string_lossy(),
+        &decisions,
+        true,
+    )
+    .expect("Resumed export should succeed");
+
+    assert!(!resumed_report.cancelled);
+    assert!(resumed_report.errors.is_empty());
+    assert_eq!(resumed_report.resumed_count, 2);
+    assert_eq!(resumed_report.exported_count, 2);
+    assert!(!checkpoint::checkpoint_path(&out_dir).exists());
+
+    for (name, _, _) in &file_sizes {
+        assert!(out_dir.join("2023/11").join(name).is_file());
+    }
+    assert!(!out_dir.join("2023/11/IMG_01_1.jpg").exists());
+    assert!(!out_dir.join("2023/11/IMG_02_1.jpg").exists());
+
+    let _ = fs::remove_dir_all(&temp_dir);
 }
 
 #[cfg(target_os = "macos")]
@@ -646,7 +931,7 @@ fn stamps_macos_creation_and_modification_timestamps() {
         "takeout_studio_times_{}.jpg",
         std::process::id()
     ));
-    fs::write(&temp_file, sample_jpeg_bytes(11)).unwrap();
+    fs::write(&temp_file, valid_jpeg_bytes(11)).unwrap();
 
     let target_ts: i64 = 1_609_459_200; // 2021-01-01 00:00:00 UTC
     let resolved = timezone::resolve_utc_timestamp(target_ts, None, "utc").unwrap();

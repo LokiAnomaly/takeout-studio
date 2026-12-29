@@ -48,6 +48,7 @@ async fn check_preflight(
 #[tauri::command]
 async fn start_export(
     app: tauri::AppHandle,
+    cancel_state: tauri::State<'_, processor::ExportCancelState>,
     source_path: Option<String>,
     source_paths: Option<Vec<String>>,
     output_path: String,
@@ -61,17 +62,26 @@ async fn start_export(
     };
 
     let should_resume = resume.unwrap_or(false);
+    let (cancel_token, session_guard) = cancel_state.begin_session();
 
     tauri::async_runtime::spawn_blocking(move || {
-        processor::run_export_sources(&app, &resolved, &output_path, &decisions, should_resume)
+        let _guard = session_guard;
+        processor::run_export_sources(
+            &app,
+            &cancel_token,
+            &resolved,
+            &output_path,
+            &decisions,
+            should_resume,
+        )
     })
     .await
     .map_err(|e| format!("Export task failed: {}", e))?
 }
 
 #[tauri::command]
-fn cancel_export() {
-    processor::request_cancel();
+fn cancel_export(cancel_state: tauri::State<'_, processor::ExportCancelState>) {
+    cancel_state.cancel_active();
 }
 
 fn open_with_os(target: &str) -> Result<(), String> {
@@ -118,6 +128,7 @@ fn open_url(url: String) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .manage(updater::VerifiedUpdateState::default())
+        .manage(processor::ExportCancelState::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             scan_takeout,
