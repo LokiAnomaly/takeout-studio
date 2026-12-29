@@ -43,6 +43,7 @@ Open the repository's **Actions** tab, pick a successful **Native (Slint) build*
 | Missing dates | Review | Read from filename, Use folder year, Skip |
 | Duplicates | Review | Keep first, Keep all |
 | Ambiguous matches | Review | Skip, Use first match |
+| Suspicious dates | Review | Keep as is, Use filename or folder year, Write anyway |
 | Skip trash, Write favorites, Write people tags, Fix wrong extensions, Skip corrupted files | Review | All on by default |
 | Folder structure | Export | Preserve Takeout folders, YYYY/MM, Flat |
 | Album handling | Export | Keep separate, Hardlink, Merge into timeline, Skip albums |
@@ -61,10 +62,6 @@ The port does not currently have:
 - the update checker
 - drag and drop, keyboard shortcuts or themes
 - mixing folders and archives, or adding several folders, in one run
-- lists of the files flagged during the scan
-- a suspicious date rule (such dates are kept as they are)
-- speed and time remaining during export
-- retrying failed files, or saving a JSON report
 - remembering your settings between launches
 
 ## Building from source

@@ -24,6 +24,12 @@ impl ProgressSink for UiSink {
     fn emit(&self, p: models::ProcessProgress) {
         let _ = self.0.upgrade_in_event_loop(move |app| {
             app.set_progress((p.percent / 100.0) as f32);
+            let mut speed = format!("{:.1} files/s, {:.1} MB/s", p.files_per_sec, p.mb_per_sec);
+            speed.push_str(&match p.eta_seconds {
+                Some(s) => format!(", {} remaining", duration(s)),
+                None => ", estimating time remaining…".into(),
+            });
+            app.set_speed_text(speed.into());
             app.set_progress_text(format!("{}: {} of {}  {}", p.stage, p.current, p.total, p.current_file).into());
         });
     }
@@ -64,7 +70,7 @@ fn decisions(app: &App) -> models::ReviewDecisions {
         write_people_tags: app.get_people(),
         fix_wrong_extensions: app.get_fix_extensions(),
         skip_corrupted: app.get_skip_corrupted(),
-        suspicious_date_rule: "keep_as_is".into(),
+        suspicious_date_rule: pick(app.get_suspicious_rule(), &["keep_as_is", "fallback_filename", "write_anyway"]),
         timezone_mode: pick(app.get_timezone_mode(), &["gps_then_local", "local", "utc"]),
     }
 }
@@ -115,37 +121,35 @@ fn main() -> Result<(), slint::PlatformError> {
             preflight(&app, &src.borrow());
         }
     });
-    let (weak, src, token) = (app.as_weak(), sources.clone(), cancel.clone());
+    let last = Rc::new(RefCell::new(None::<Job>));
+    let (weak, src, token, job) = (app.as_weak(), sources.clone(), cancel.clone(), last.clone());
     app.on_start_export(move || {
         let Some(app) = weak.upgrade() else { return };
-        *token.borrow_mut() = CancelToken::new();
-        let (cancel, paths, out) = (token.borrow().clone(), src.borrow().clone(), app.get_output().to_string());
-        let (d, resume, weak) = (decisions(&app), app.get_can_resume() && app.get_resume(), weak.clone());
-        app.set_exporting(true);
-        app.set_progress(0.0);
-        std::thread::spawn(move || {
-            let sink = UiSink(weak.clone());
-            let result = processor::run_export_with_sink(None, &sink, &cancel, &paths, &out, &d, resume);
-            let _ = weak.upgrade_in_event_loop(move |app| {
-                app.set_exporting(false);
-                match result {
-                    Ok(r) => {
-                        let written = human(folder_size(std::path::Path::new(app.get_output().as_str())));
-                        app.set_report(format!(
-                            "Output folder size: {written}\n{}\nExported: {}\nMetadata written: {}\nSkipped: {}\nHardlinks: {}\nResumed: {}\nErrors: {}",
-                            if r.cancelled { "Export cancelled" } else { "Export complete" },
-                            r.exported_count, r.metadata_written, r.skipped_count,
-                            r.hardlinks_created, r.resumed_count, r.errors.len()
-                        ).into());
-                        let errors: Vec<slint::SharedString> =
-                            r.errors.iter().map(|e| format!("{}: {}", e.file, e.reason).into()).collect();
-                        app.set_errors(slint::ModelRc::new(slint::VecModel::from(errors)));
-                        app.set_page(3);
-                    }
-                    Err(e) => app.set_export_note(format!("Export failed: {e}").into()),
-                }
-            });
-        });
+        let new = Job { paths: src.borrow().clone(), out: app.get_output().to_string(), decisions: decisions(&app) };
+        *job.borrow_mut() = Some(new.clone());
+        let resume = app.get_can_resume() && app.get_resume();
+        export(&app, &mut token.borrow_mut(), new, resume);
+    });
+    let (weak, token, job) = (app.as_weak(), cancel.clone(), last.clone());
+    app.on_retry_failed(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let Some(old) = job.borrow().clone() else { return };
+        app.set_output(old.out.as_str().into());
+        app.set_page(2);
+        // Resuming skips what the checkpoint already holds, so only the rest is exported.
+        export(&app, &mut token.borrow_mut(), old, true);
+    });
+    let weak = app.as_weak();
+    app.on_save_report(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let dialog = rfd::FileDialog::new().add_filter("JSON", &["json"]).set_file_name("takeout-studio-report.json");
+        if let Some(file) = dialog.save_file() {
+            let note = match std::fs::write(&file, app.get_report_json().as_str()) {
+                Ok(()) => format!("Report saved to {}", file.display()),
+                Err(e) => format!("Could not save the report: {e}"),
+            };
+            app.set_report_note(note.into());
+        }
     });
     let token = cancel.clone();
     app.on_cancel(move || token.borrow().cancel());
@@ -170,6 +174,56 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     slint::run_event_loop()
+}
+
+/// What one export was started with, kept so that a retry uses the same.
+#[derive(Clone)]
+struct Job {
+    paths: Vec<String>,
+    out: String,
+    decisions: models::ReviewDecisions,
+}
+
+fn export(app: &App, token: &mut CancelToken, job: Job, resume: bool) {
+    *token = CancelToken::new();
+    let (cancel, weak) = (token.clone(), app.as_weak());
+    app.set_speed_text("".into());
+    app.set_export_note("".into());
+        app.set_exporting(true);
+        app.set_progress(0.0);
+        std::thread::spawn(move || {
+            let sink = UiSink(weak.clone());
+            let Job { paths, out, decisions: d } = job;
+            let result = processor::run_export_with_sink(None, &sink, &cancel, &paths, &out, &d, resume);
+            let _ = weak.upgrade_in_event_loop(move |app| {
+                app.set_exporting(false);
+                app.set_can_retry(false);
+                match result {
+                    Ok(r) => {
+                        app.set_report_json(serde_json::to_string_pretty(&r).unwrap_or_default().into());
+                        app.set_report_note("".into());
+                        // Retrying needs a checkpoint that matches the settings of this run.
+                        if !r.cancelled && !r.errors.is_empty() {
+                            let info = processor::check_preflight(None, &paths, &out, Some(&d));
+                            app.set_can_retry(info.exiftool_available && info.overlap_error.is_none()
+                                && info.checkpoint.is_some_and(|c| c.config_matches));
+                        }
+                        let written = human(folder_size(std::path::Path::new(app.get_output().as_str())));
+                        app.set_report(format!(
+                            "Output folder size: {written}\n{}\nExported: {}\nMetadata written: {}\nSkipped: {}\nHardlinks: {}\nResumed: {}\nErrors: {}",
+                            if r.cancelled { "Export cancelled" } else { "Export complete" },
+                            r.exported_count, r.metadata_written, r.skipped_count,
+                            r.hardlinks_created, r.resumed_count, r.errors.len()
+                        ).into());
+                        let errors: Vec<slint::SharedString> =
+                            r.errors.iter().map(|e| format!("{}: {}", e.file, e.reason).into()).collect();
+                        app.set_errors(slint::ModelRc::new(slint::VecModel::from(errors)));
+                        app.set_page(3);
+                    }
+                    Err(e) => app.set_export_note(format!("Export failed: {e}").into()),
+                }
+            });
+        });
 }
 
 /// Checks the destination against the current sources and settings.
@@ -202,6 +256,14 @@ fn human(bytes: u64) -> String {
         i += 1;
     }
     format!("{n:.1} {}", units[i])
+}
+
+fn duration(s: u64) -> String {
+    match (s / 3600, s / 60 % 60, s % 60) {
+        (0, 0, s) => format!("{s} s"),
+        (0, m, s) => format!("{m} min {s} s"),
+        (h, m, _) => format!("{h} h {m} min"),
+    }
 }
 
 fn folder_size(dir: &std::path::Path) -> u64 {
@@ -246,6 +308,33 @@ fn scan(weak: slint::Weak<App>, paths: Vec<String>) {
                     size("Estimated output", format!("up to {}", human(s.total_bytes)));
                     app.set_needed(format!("Up to about {}", human(s.total_bytes)).into());
                     app.set_stats(slint::ModelRc::new(slint::VecModel::from(rows)));
+                    let warnings = s.scan_warnings.iter().map(|w| match &w.entry {
+                        Some(entry) => format!("{} ({entry}): {}", w.source, w.reason),
+                        None => format!("{}: {}", w.source, w.reason),
+                    }).collect();
+                    let (names, lists): (Vec<slint::SharedString>, Vec<FlagList>) = [
+                        ("Scan warnings", warnings),
+                        ("Missing dates", s.missing_files),
+                        ("Possible duplicates", s.duplicate_files),
+                        ("Ambiguous matches", s.ambiguous_files),
+                        ("Suspicious dates", s.suspicious_date_files),
+                        ("Wrong extensions", s.wrong_extension_files),
+                        ("Corrupted files", s.corrupted_files),
+                        ("Trash items", s.trash_files),
+                        ("Existing EXIF", s.existing_exif_files),
+                    ]
+                    .into_iter()
+                    .filter(|(_, files): &(&str, Vec<String>)| !files.is_empty())
+                    .map(|(name, files)| {
+                        let title: slint::SharedString = format!("{name} ({})", files.len()).into();
+                        let files: Vec<slint::SharedString> = files.into_iter().map(Into::into).collect();
+                        let files = slint::ModelRc::new(slint::VecModel::from(files));
+                        (title.clone(), FlagList { name: title, files })
+                    })
+                    .unzip();
+                    app.set_flag_index(0);
+                    app.set_flags(slint::ModelRc::new(slint::VecModel::from(lists)));
+                    app.set_flag_names(slint::ModelRc::new(slint::VecModel::from(names)));
                     app.set_has_result(true);
                 }
                 Err(e) => app.set_status(format!("Scan failed: {e}").into()),

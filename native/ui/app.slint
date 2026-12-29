@@ -100,6 +100,8 @@ component Toggle inherits Row {
     Switch { text: ""; checked <=> root.on; toggled => { root.changed(); } }
 }
 
+export struct FlagList { name: string, files: [string] }
+
 export component App inherits Window {
     title: "Takeout Studio";
     icon: @image-url("../../src-tauri/icons/icon.png");
@@ -137,6 +139,16 @@ export component App inherits Window {
     in property <string> export-note;
     in property <string> report: "No export yet.";
     in property <[string]> errors;
+    in property <[FlagList]> flags;
+    in property <[string]> flag-names;
+    in-out property <int> flag-index;
+    in-out property <int> suspicious-rule;
+    in property <string> speed-text;
+    in property <string> report-json;
+    in property <string> report-note;
+    in property <bool> can-retry;
+    callback retry-failed();
+    callback save-report();
     callback pick-output();
     callback start-export();
     callback cancel();
@@ -186,6 +198,12 @@ export component App inherits Window {
             if has-result: Card {
                 for stat in stats: Row { title: stat.label; Text { text: stat.value; font-weight: 600; vertical-alignment: center; } }
             }
+            if has-result && flags.length > 0: Text { text: "Flagged files"; font-size: 18px; font-weight: 600; }
+            if has-result && flags.length > 0: ComboBox { model: flag-names; current-index <=> flag-index; }
+            if has-result && flags.length > 0: ListView {
+                height: 240px;
+                for f in flags[flag-index].files: Text { text: f; overflow: elide; height: 22px; }
+            }
         }
         if page == 1: Page {
             title: "Review";
@@ -203,6 +221,7 @@ export component App inherits Window {
                 Option { title: "Missing dates"; model: ["Read from filename", "Use folder year", "Skip"]; index <=> missing-rule; changed => { settings-changed(); } }
                 Option { title: "Duplicates"; model: ["Keep first", "Keep all"]; index <=> duplicate-rule; changed => { settings-changed(); } }
                 Option { title: "Ambiguous matches"; model: ["Skip", "Use first match"]; index <=> ambiguous-rule; changed => { settings-changed(); } }
+                Option { title: "Suspicious dates"; model: ["Keep as is", "Use filename or folder year", "Write anyway"]; index <=> suspicious-rule; changed => { settings-changed(); } }
             }
             Card {
                 Toggle { title: "Skip trash"; on <=> skip-trash; changed => { settings-changed(); } }
@@ -248,12 +267,20 @@ export component App inherits Window {
             }
             if exporting: ProgressIndicator { progress: root.progress; }
             if exporting: Text { text: progress-text; overflow: elide; }
+            if exporting: Text { text: speed-text; opacity: 0.65; }
         }
         if page == 3: Page {
             title: "Report";
             // No word-wrap here: wrapped text reports too small a minimum height, so the card gets squeezed.
             Card { VerticalLayout { padding: 16px; Text { text: report; } } }
-            HorizontalLayout { alignment: start; Button { text: "Open output folder"; primary: true; enabled: output != ""; clicked => { open-output(); } } }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                Button { text: "Open output folder"; primary: true; enabled: output != ""; clicked => { open-output(); } }
+                if can-retry: Button { text: "Retry failed files"; enabled: !exporting && !busy; clicked => { retry-failed(); } }
+                Button { text: "Save JSON report"; enabled: report-json != "" && !exporting; clicked => { save-report(); } }
+            }
+            if report-note != "": Text { text: report-note; wrap: word-wrap; }
             if errors.length > 0: ListView { height: 240px; for e in errors: Text { text: e; wrap: word-wrap; } }
         }
         if page == 4: Page {
