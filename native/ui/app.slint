@@ -203,7 +203,6 @@ export component App inherits Window {
                 Option { title: "Missing dates"; model: ["Read from filename", "Use folder year", "Skip"]; index <=> missing-rule; changed => { settings-changed(); } }
                 Option { title: "Duplicates"; model: ["Keep first", "Keep all"]; index <=> duplicate-rule; changed => { settings-changed(); } }
                 Option { title: "Ambiguous matches"; model: ["Skip", "Use first match"]; index <=> ambiguous-rule; changed => { settings-changed(); } }
-                Option { title: "Albums"; model: ["Keep separate", "Hardlink", "Merge", "Skip albums"]; index <=> album-mode; changed => { settings-changed(); } }
             }
             Card {
                 Toggle { title: "Skip trash"; on <=> skip-trash; changed => { settings-changed(); } }
@@ -232,6 +231,15 @@ export component App inherits Window {
                     { title: "Organize by YYYY/MM", note: "Sort chronologically into Year/Month folders plus Unknown Date/." },
                     { title: "Flat export", note: "Place all media into one folder with collision-safe renaming." },
                 ]: Choice { title: choice.title; note: choice.note; selected: output-mode == i; chosen => { if !exporting { output-mode = i; settings-changed(); } } }
+            }
+            Text { text: "Album handling"; font-size: 18px; font-weight: 600; }
+            Card {
+                for choice[i] in [
+                    { title: "Keep albums separate", note: "Store album items in Albums/<Name> (or their original folder)." },
+                    { title: "Link albums (0 extra space)", note: "Export once to timeline & NTFS-hardlink into Albums/<Name>. Falls back to copying on exFAT/FAT32 drives." },
+                    { title: "Merge into timeline", note: "Sort album photos into YYYY/MM or flat output with everything else." },
+                    { title: "Skip album folders", note: "Export only main timeline folders and omit album copies." },
+                ]: Choice { title: choice.title; note: choice.note; selected: album-mode == i; chosen => { if !exporting { album-mode = i; settings-changed(); } } }
             }
             HorizontalLayout {
                 alignment: start;
