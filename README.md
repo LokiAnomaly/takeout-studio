@@ -4,7 +4,7 @@
   <p><strong>A local-first desktop utility for Windows, macOS, and Linux that restores, audits, deduplicates, and exports Google Photos Takeout archives—straight from multiple folders, <code>.zip</code>, or <code>.tgz</code> / <code>.tar.gz</code> archives.</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-0.5.2-111111?style=flat-square" alt="Version 0.5.2" />
+    <img src="https://img.shields.io/badge/version-0.6.0-111111?style=flat-square" alt="Version 0.6.0" />
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-111111?style=flat-square" alt="Windows | macOS | Linux" />
     <img src="https://img.shields.io/badge/built%20with-Tauri%20v2%20%2B%20Rust-111111?style=flat-square" alt="Tauri v2 + Rust" />
     <img src="https://img.shields.io/badge/processing-100%25%20Offline-111111?style=flat-square" alt="100% Offline" />
@@ -14,6 +14,8 @@
     </a>
   </p>
 
+  > **Local-first by design:** Your original Takeout folders, `.zip`, and `.tgz` archives are opened read-only and stay untouched. Scanning, deduplication, offline GPS timezone lookup, and EXIF restoration run locally on your machine — no photo, video, coordinate, or metadata upload ever happens.
+  
   <p>
     <a href="https://github.com/nuweshhh/takeout-studio/releases/latest"><strong>Download Latest Release (Windows · macOS · Linux)</strong></a>
   </p>
@@ -140,20 +142,20 @@ flowchart LR
 Download the latest installer for your platform from [GitHub Releases](https://github.com/nuweshhh/takeout-studio/releases/latest):
 
 ### Windows (Windows 10 / 11 x64)
-- **NSIS Installer (Recommended):** `Takeout Studio_0.5.2_x64-setup.exe`
-- **MSI Package:** `Takeout Studio_0.5.2_x64_en-US.msi`
+- **NSIS Installer (Recommended):** `Takeout Studio_0.6.0_x64-setup.exe`
+- **MSI Package:** `Takeout Studio_0.6.0_x64_en-US.msi`
 - **ExifTool:** Bundled automatically inside the installer—no separate setup required.
 - *SmartScreen Note:* Because installers are not yet EV code-signed, Windows Defender SmartScreen may prompt on first run. Click **More info → Run anyway**.
 
 ### macOS (Apple Silicon & Intel)
-- **Apple Silicon (M1/M2/M3/M4):** `Takeout Studio_0.5.2_aarch64.dmg`
-- **Intel:** `Takeout Studio_0.5.2_x64.dmg`
+- **Apple Silicon (M1/M2/M3/M4):** `Takeout Studio_0.6.0_aarch64.dmg`
+- **Intel:** `Takeout Studio_0.6.0_x64.dmg`
 - **ExifTool:** Install once via Homebrew (`brew install exiftool`). Takeout Studio automatically checks `/opt/homebrew/bin/exiftool`, `/usr/local/bin/exiftool`, `/opt/local/bin/exiftool`, and `PATH`.
 - *Gatekeeper Note:* Because macOS builds are currently unsigned, right-click the app → **Open** (or remove quarantine via `xattr -cr "/Applications/Takeout Studio.app"`).
 
 ### Linux (x64)
-- **AppImage:** `Takeout Studio_0.5.2_amd64.AppImage` *(make executable with `chmod +x`)*
-- **Debian / Ubuntu:** `Takeout Studio_0.5.2_amd64.deb`
+- **AppImage:** `Takeout Studio_0.6.0_amd64.AppImage` *(make executable with `chmod +x`)*
+- **Debian / Ubuntu:** `Takeout Studio_0.6.0_amd64.deb`
 - **ExifTool:** Install via your distribution's package manager (e.g., `sudo apt install libimage-exiftool-perl` on Debian/Ubuntu or `sudo dnf install perl-Image-ExifTool` on Fedora).
 
 ### Uninstallation
@@ -346,14 +348,37 @@ npm run tauri build
 
 ---
 
-## Privacy and Data Safety
+## Privacy, Security & Data Safety
 
-- **100% Local Media & Timezone Processing:** All archive indexing, hashing, extraction, file copying, GPS-to-timezone lookup (`tzf-rs` embedded dataset), and ExifTool metadata writing happen locally on your machine. No photos, videos, coordinates, or metadata ever leave your computer.
-- **No Telemetry:** Takeout Studio includes zero analytics or crash-reporting services. The only optional network request is checking the public GitHub Releases API for newer app versions (toggleable in **Settings → App Updates**).
-- **Read-Only Sources & Path-Traversal Guards:** Your original Takeout folders, `.zip`, and `.tgz` archives are never modified, renamed, or deleted. Both ZIP Slip (`enclosed_name`) and Tar Slip (`sanitize_tar_path`) entries are rejected automatically.
-- **Pre-Flight Disk Space & Crash Recovery:** Compares required archive bytes against available space on the target drive before export starts, and persists `.takeout-studio-checkpoint.jsonl` live so interruptions never force a full restart.
-- **Graceful Cancellation & Error Isolation:** Clicking **Cancel** stops active reader threads and workers cleanly, shuts down ExifTool processes, and preserves the checkpoint; per-file errors are isolated and logged in `ProcessReport` without crashing the run.
-- **Scoped ExifTool Writes:** Folder exports read sources via `exiftool -o <dest>` without modifying the original; `-overwrite_original` runs **only on newly extracted or copied files inside your destination folder**.
+Your photo library is irreplaceable. Every stage of Takeout Studio is built around keeping source files untouched, narrowing the app's attack surface, and recovering cleanly from interruptions or malformed archives.
+
+| Layer | Protection | How It Works in Code |
+| :--- | :--- | :--- |
+| **Source Protection** | Strictly read-only inputs | Sources are indexed and read in place; exports write strictly to a separate destination. Folder exports use `exiftool -o <dest>`, and `-overwrite_original` runs only on newly copied or extracted destination files (`processor/exiftool.rs`). |
+| **Overlap Prevention** | Blocks recursive/self-overwriting exports | Rust canonicalizes source and destination paths — resolving symlinks, Windows `\\?\` prefixes, and not-yet-created folders — and rejects exporting into a source folder, inside a source folder, or into a parent directory containing one (`processor/paths.rs`). |
+| **Offline Processing** | Zero cloud uploads, zero telemetry | Archive parsing, `BLAKE3` hashing, offline GPS-to-IANA timezone conversion (`tzf-rs` + `chrono-tz`), and ExifTool writes run locally. No analytics, crash reporters, or cloud APIs exist in the app. |
+| **Archive & CLI Safety** | Path-traversal and injection guards | Rejects ZIP Slip (`enclosed_name`), Tar Slip (`sanitize_tar_path`), and `CR`/`LF`/`NUL` control characters in archive entry paths (`archive.rs`), and validates every newline-delimited argument sent to ExifTool's `-@ -` stdin stream (`processor/exiftool.rs`, `processor/metadata.rs`). |
+| **Hardened Desktop Shell** | Restrictive Content Security Policy (CSP) | Production builds enforce a strict CSP (`default-src 'self'; script-src 'self'`) scoped exclusively to bundled assets and Tauri IPC — blocking remote scripts, `eval`, frames, and unauthorized outbound requests (`tauri.conf.json`). External links allow `https://` only (`lib.rs`). |
+| **Verified Updates** | Backend-locked, SHA-256 checked updater | The optional GitHub Releases update check can be disabled in **Settings → App Updates**. Downloads ignore frontend URLs, accept only official GitHub HTTPS release hosts (including across redirects), enforce a 250 MB cap, stream to a unique `.part` file, and verify the SHA-256 digest against `SHA256SUMS.txt` before launching or mounting (`updater.rs`). |
+| **Crash & Power-Cut Safety** | Pre-flight checks, durable checkpoints & auto-recovery | Checks target disk free space before export, isolates per-session cancellation tokens (`processor/cancel.rs`), records output byte sizes in `.takeout-studio-checkpoint.jsonl` with periodic `sync_data()` flushes to detect truncated files on resume (`checkpoint.rs`), and automatically respawns a crashed ExifTool worker instead of silently dropping metadata writes. |
+
+### What Network Access Exists?
+
+Takeout Studio makes **no network requests during scanning, auditing, deduplication, or export**. The only optional network request is checking the public GitHub Releases API (`api.github.com`) for newer app versions — which you can turn off in **Settings → App Updates**.
+
+### Verifying Downloads & Building From Source
+
+Release binaries are currently unsigned open-source builds (no paid EV certificate or Apple Developer notarization), so Windows SmartScreen or macOS Gatekeeper may display a warning on first launch. Rather than taking that on trust, you can:
+
+1. **Verify checksums** against `SHA256SUMS.txt` attached to each GitHub Release:
+   - **Windows (PowerShell):** `Get-FileHash <installer-file> -Algorithm SHA256`
+   - **macOS / Linux:** `shasum -a 256 <file>` or `sha256sum <file>`
+2. **Audit the code & CI logs** — every release binary is built publicly via [GitHub Actions](.github/workflows/release.yml) from this repository.
+3. **Build locally** yourself using the commands in the *Development* section below.
+
+### Reporting Security Issues
+
+If you discover a security bug, path-validation issue, or data-loss edge case, please open a report on [GitHub Issues](https://github.com/nuweshhh/takeout-studio/issues) (or use GitHub's **Security → Report a vulnerability** advisory if available) without attaching private photos or unredacted personal metadata.
 
 ---
 
