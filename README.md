@@ -19,6 +19,8 @@
   </p>
 </div>
 
+> **Native Windows version:** there is also a [Slint port of Takeout Studio](native/README.md), with screenshots and build instructions.
+
 > **Local-first & read-only by design:** Your original Takeout folders, `.zip`, and `.tgz` archives are never modified, renamed, or deleted. Scanning, deduplication, offline GPS timezone lookup, and EXIF restoration run 100% locally on your machine—zero photo, video, coordinate, or metadata uploads ever happen.
 
 ---
@@ -479,7 +481,7 @@ Contributions, bug reports, and feature suggestions are welcome:
 ### License
 
 - **Takeout Studio source code:** Licensed under the [MIT License](LICENSE).
-- **Slint GUI port (`native/`):** By Loki Δ∇∆ ([LokiAnomaly](https://github.com/LokiAnomaly/takeout-studio)), licensed under [GPL-3.0-or-later](native/LICENSE). It compiles the MIT-licensed engine from `src-tauri/`.
+- **Slint GUI port (`native/`):** By Loki Δ∇∆ ([LokiAnomaly](https://github.com/LokiAnomaly/takeout-studio)), licensed under [GPL-3.0-or-later](native/LICENSE). It compiles the MIT-licensed engine from `src-tauri/`. See the [Slint port README](native/README.md).
 - **Bundled ExifTool (Windows & macOS):** Release builds bundle [ExifTool](https://exiftool.org/) by Phil Harvey, dual-licensed under the GNU GPL (v1 or later) and the Artistic License (same terms as Perl). See `src-tauri/resources/THIRD-PARTY-LICENSES.txt` for details.
 
 ### Author & Acknowledgements
