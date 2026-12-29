@@ -24,6 +24,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use sysinfo::{DiskKind, Disks};
 use tar::Archive as TarArchive;
+#[cfg(target_os = "macos")]
+use tauri::Manager;
 use tauri::{AppHandle, Emitter};
 
 const QUICKTIME_VIDEO_EXTS: &[&str] = &["mp4", "mov", "m4v", "3gp"];
@@ -42,81 +44,164 @@ fn is_quicktime_video(path: &Path) -> bool {
     archive::is_ext(path, QUICKTIME_VIDEO_EXTS)
 }
 
-fn resolve_exiftool_cmd() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(dir) = exe_path.parent() {
-                let bundled = dir.join("resources").join("exiftool.exe");
-                if bundled.exists() {
-                    return bundled;
-                }
-                let adjacent = dir.join("exiftool.exe");
-                if adjacent.exists() {
-                    return adjacent;
+#[cfg(target_os = "macos")]
+enum ExifToolInvocation {
+    PerlScript(PathBuf),
+    Binary(PathBuf),
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_exiftool(app: Option<&AppHandle>) -> ExifToolInvocation {
+    if let Some(handle) = app {
+        if let Ok(res_dir) = handle.path().resource_dir() {
+            for rel in ["resources/exiftool/exiftool", "exiftool/exiftool"] {
+                let candidate = res_dir.join(rel);
+                if candidate.is_file() {
+                    return ExifToolInvocation::PerlScript(candidate);
                 }
             }
         }
-        return PathBuf::from("exiftool");
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(dir) = exe_path.parent() {
+            for candidate in [
+                dir.join("../Resources/resources/exiftool/exiftool"),
+                dir.join("../Resources/exiftool/exiftool"),
+                dir.join("resources/exiftool/exiftool"),
+            ] {
+                if candidate.is_file() {
+                    return ExifToolInvocation::PerlScript(candidate);
+                }
+            }
+        }
+    }
+
+    let dev_bundled = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join("exiftool")
+        .join("exiftool");
+    if dev_bundled.is_file() {
+        return ExifToolInvocation::PerlScript(dev_bundled);
+    }
+
+    for candidate in [
+        "/opt/homebrew/bin/exiftool",
+        "/usr/local/bin/exiftool",
+        "/opt/local/bin/exiftool",
+        "/usr/bin/exiftool",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return ExifToolInvocation::Binary(p);
+        }
+    }
+
+    ExifToolInvocation::Binary(PathBuf::from("exiftool"))
+}
+
+fn exiftool_command(app: Option<&AppHandle>) -> Command {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app;
+        let path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .and_then(|dir| {
+                let bundled = dir.join("resources").join("exiftool.exe");
+                if bundled.exists() {
+                    return Some(bundled);
+                }
+                let adjacent = dir.join("exiftool.exe");
+                if adjacent.exists() {
+                    return Some(adjacent);
+                }
+                None
+            })
+            .unwrap_or_else(|| PathBuf::from("exiftool"));
+
+        let mut cmd = Command::new(path);
+        cmd.creation_flags(0x08000000);
+        cmd
     }
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(macos_dir) = exe_path.parent() {
-                // AppName.app/Contents/Resources/exiftool
-                let bundled = macos_dir.join("../Resources/exiftool");
-                if bundled.exists() {
-                    return bundled;
+        match resolve_macos_exiftool(app) {
+            ExifToolInvocation::PerlScript(script) => {
+                if Path::new("/usr/bin/perl").is_file() {
+                    let mut cmd = Command::new("/usr/bin/perl");
+                    cmd.arg(script);
+                    cmd
+                } else {
+                    Command::new(script)
                 }
             }
+            ExifToolInvocation::Binary(bin) => Command::new(bin),
         }
-        for candidate in [
-            "/opt/homebrew/bin/exiftool",
-            "/usr/local/bin/exiftool",
-            "/opt/local/bin/exiftool",
-        ] {
-            let p = PathBuf::from(candidate);
-            if p.exists() {
-                return p;
-            }
-        }
-        return PathBuf::from("exiftool");
     }
 
     #[cfg(target_os = "linux")]
     {
-        for candidate in ["/usr/bin/exiftool", "/usr/local/bin/exiftool"] {
-            let p = PathBuf::from(candidate);
-            if p.exists() {
-                return p;
-            }
-        }
-        PathBuf::from("exiftool")
+        let _ = app;
+        let path = ["/usr/bin/exiftool", "/usr/local/bin/exiftool"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("exiftool"));
+        Command::new(path)
     }
 }
 
-fn exiftool_command() -> Command {
-    let mut cmd = Command::new(resolve_exiftool_cmd());
+#[cfg(not(windows))]
+fn resolve_existing_canonical(target: &Path) -> PathBuf {
+    for ancestor in target.ancestors() {
+        if ancestor.exists() {
+            return fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+        }
+    }
+    target.to_path_buf()
+}
+
+fn find_best_mount_disk<'a>(disks: &'a Disks, target: &Path) -> Option<&'a sysinfo::Disk> {
     #[cfg(windows)]
-    cmd.creation_flags(0x08000000);
-    cmd
+    {
+        let target_str = target.to_string_lossy().to_ascii_lowercase();
+        let mut best_match_len = 0;
+        let mut best_disk = None;
+        for disk in disks {
+            let mount = disk.mount_point().to_string_lossy().to_ascii_lowercase();
+            if target_str.starts_with(&mount) && mount.len() >= best_match_len {
+                best_match_len = mount.len();
+                best_disk = Some(disk);
+            }
+        }
+        best_disk
+    }
+
+    #[cfg(not(windows))]
+    {
+        let resolved = resolve_existing_canonical(target);
+        let mut best_disk = None;
+        let mut best_components = 0usize;
+        for disk in disks {
+            let mount = disk.mount_point();
+            if resolved.starts_with(mount) {
+                let count = mount.components().count();
+                if best_disk.is_none() || count >= best_components {
+                    best_components = count;
+                    best_disk = Some(disk);
+                }
+            }
+        }
+        best_disk
+    }
 }
 
 fn detect_disk_kind_for_path(disks: &Disks, target: &Path) -> DiskKind {
-    let mut best_match_len = 0;
-    let mut kind = DiskKind::Unknown(-1);
-    let target_str = target.to_string_lossy().to_ascii_lowercase();
-
-    for disk in disks {
-        let mount = disk.mount_point().to_string_lossy().to_ascii_lowercase();
-        if target_str.starts_with(&mount) && mount.len() >= best_match_len {
-            best_match_len = mount.len();
-            kind = disk.kind();
-        }
-    }
-
-    kind
+    find_best_mount_disk(disks, target)
+        .map(|d| d.kind())
+        .unwrap_or(DiskKind::Unknown(-1))
 }
 
 fn is_hdd_involved(source_paths: &[String], output_path: &Path) -> bool {
@@ -134,25 +219,17 @@ fn is_hdd_involved(source_paths: &[String], output_path: &Path) -> bool {
 }
 
 pub fn check_preflight(
+    app: Option<&AppHandle>,
     output_path: &str,
     decisions: Option<&ReviewDecisions>,
 ) -> PreflightInfo {
     let target = Path::new(output_path);
-    let mut best_match_len = 0;
-    let mut available_bytes = 0;
-    let target_str = target.to_string_lossy().to_ascii_lowercase();
+    let available_bytes = Disks::new_with_refreshed_list()
+        .ok()
+        .and_then(|disks| find_best_mount_disk(&disks, target).map(|d| d.available_space()))
+        .unwrap_or(0);
 
-    if let Ok(disks) = Disks::new_with_refreshed_list() {
-        for disk in &disks {
-            let mount = disk.mount_point().to_string_lossy().to_ascii_lowercase();
-            if target_str.starts_with(&mount) && mount.len() >= best_match_len {
-                best_match_len = mount.len();
-                available_bytes = disk.available_space();
-            }
-        }
-    }
-
-    let exiftool_available = exiftool_command()
+    let exiftool_available = exiftool_command(app)
         .arg("-ver")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -169,18 +246,25 @@ pub fn check_preflight(
     }
 }
 
-/// Stamps OS modification and (on Windows) creation times from the true UTC instant.
-fn apply_os_file_times(path: &Path, ts: &ResolvedTimestamp) {
+/// Stamps OS modification and (on Windows/macOS) creation (`birthtime`) timestamps
+/// natively from the true UTC instant.
+pub(crate) fn apply_os_file_times(path: &Path, ts: &ResolvedTimestamp) {
     let secs = ts.utc_dt.and_utc().timestamp();
     if secs <= 0 {
         return;
     }
     let st = UNIX_EPOCH + Duration::from_secs(secs as u64);
     if let Ok(file) = OpenOptions::new().write(true).open(path) {
+        #[cfg_attr(target_os = "linux", allow(unused_mut))]
         let mut times = FileTimes::new().set_modified(st);
         #[cfg(windows)]
         {
             use std::os::windows::fs::FileTimesExt;
+            times = times.set_created(st);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::darwin::fs::FileTimesExt;
             times = times.set_created(st);
         }
         let _ = file.set_times(times);
@@ -348,8 +432,8 @@ struct ExifWorker {
 }
 
 impl ExifWorker {
-    fn spawn() -> Option<Self> {
-        let mut child = exiftool_command()
+    fn spawn(app: Option<&AppHandle>) -> Option<Self> {
+        let mut child = exiftool_command(app)
             .args([
                 "-stay_open",
                 "True",
@@ -1183,7 +1267,6 @@ pub fn run_export_sources(
 
     let total = jobs.len() as u64;
     if total == 0 {
-        // Everything was already completed in a resumed checkpoint or skipped
         checkpoint::remove_checkpoint(out_root);
         return Ok(ProcessReport {
             output_path: output_path.to_string(),
@@ -1483,7 +1566,7 @@ pub fn run_export_sources(
             let dec_ref = &decisions_clone;
 
             s.spawn(move || {
-                let mut exif_worker = ExifWorker::spawn();
+                let mut exif_worker = ExifWorker::spawn(Some(app));
                 let mut zip_cache = ZipCache::new();
                 let progress = ProgressCtx {
                     app,
@@ -1513,6 +1596,10 @@ pub fn run_export_sources(
                             _ => false,
                         };
                         if wrote {
+                            #[cfg(target_os = "macos")]
+                            if let Some(t) = ts {
+                                apply_os_file_times(&task.dest, t);
+                            }
                             meta_ref.fetch_add(1, Ordering::Relaxed);
                         } else if let Some(t) = ts {
                             apply_os_file_times(&task.dest, t);
@@ -1595,6 +1682,10 @@ pub fn run_export_sources(
                                                     if worker.write_metadata_to_output(
                                                         src_path, &dest, meta, dec_ref,
                                                     ) {
+                                                        #[cfg(target_os = "macos")]
+                                                        if let Some(t) = ts {
+                                                            apply_os_file_times(&dest, t);
+                                                        }
                                                         copied_via_exiftool = true;
                                                         exported_ref
                                                             .fetch_add(1, Ordering::Relaxed);
@@ -1649,6 +1740,10 @@ pub fn run_export_sources(
                                                         _ => false,
                                                     };
                                                     if wrote {
+                                                        #[cfg(target_os = "macos")]
+                                                        if let Some(t) = ts {
+                                                            apply_os_file_times(&dest, t);
+                                                        }
                                                         meta_ref.fetch_add(1, Ordering::Relaxed);
                                                         wrote_meta = true;
                                                     } else if let Some(t) = ts {
@@ -1747,6 +1842,10 @@ pub fn run_export_sources(
                                                 _ => false,
                                             };
                                             if wrote {
+                                                #[cfg(target_os = "macos")]
+                                                if let Some(t) = ts {
+                                                    apply_os_file_times(&dest, t);
+                                                }
                                                 meta_ref.fetch_add(1, Ordering::Relaxed);
                                                 wrote_meta = true;
                                             } else if let Some(t) = ts {
@@ -1808,6 +1907,10 @@ pub fn run_export_sources(
                             _ => false,
                         };
                         if wrote {
+                            #[cfg(target_os = "macos")]
+                            if let Some(t) = ts {
+                                apply_os_file_times(&task.dest, t);
+                            }
                             meta_ref.fetch_add(1, Ordering::Relaxed);
                         } else if let Some(t) = ts {
                             apply_os_file_times(&task.dest, t);

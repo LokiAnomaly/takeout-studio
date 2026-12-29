@@ -32,11 +32,12 @@ async fn scan_takeout(
 
 #[tauri::command]
 async fn check_preflight(
+    app: tauri::AppHandle,
     output_path: String,
     decisions: Option<ReviewDecisions>,
 ) -> Result<PreflightInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        processor::check_preflight(&output_path, decisions.as_ref())
+        processor::check_preflight(Some(&app), &output_path, decisions.as_ref())
     })
     .await
     .map_err(|e| format!("Preflight check failed: {}", e))

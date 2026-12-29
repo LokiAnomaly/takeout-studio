@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Sun,
@@ -35,11 +36,18 @@ export function SettingsScreen() {
     setUpdateInfo,
   } = useWorkspaceStore();
 
+  const [appVersion, setAppVersion] = useState("0.5.2");
   const [checking, setChecking] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(
     null
   );
+
+  useEffect(() => {
+    getVersion()
+      .then(setAppVersion)
+      .catch(() => {});
+  }, []);
 
   function handleOpenUrl(url: string) {
     invoke("open_url", { url }).catch(() => {});
@@ -207,8 +215,8 @@ export function SettingsScreen() {
             <strong className="text-[var(--text-primary)]">
               Read-only source:
             </strong>{" "}
-            Your original Google Takeout folder is never modified or deleted.
-            All exports write to a separate destination directory.
+            Your original Google Takeout folders and archives are never modified
+            or deleted. All exports write to a separate destination directory.
           </li>
         </ul>
       </div>
@@ -220,9 +228,11 @@ export function SettingsScreen() {
           <span>Engine stack</span>
         </div>
         <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-          Takeout Studio v0.5.0 · Tauri v2 + Rust parallel scanner (jwalk),
-          BLAKE3 deduplication (rayon), and persistent exiftool -stay_open
-          metadata writer.
+          Takeout Studio v{appVersion} · Tauri v2 + Rust parallel scanner
+          (jwalk), multi-folder / .zip / .tgz streaming, offline GPS timezones
+          (tzf-rs), BLAKE3 deduplication (rayon), crash-resume checkpoints,
+          zero-space album hardlinks, and persistent exiftool -stay_open
+          metadata workers.
         </p>
       </div>
 

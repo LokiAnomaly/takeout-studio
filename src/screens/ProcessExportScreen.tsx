@@ -25,6 +25,13 @@ import {
   AlbumMode,
 } from "../store/useWorkspaceStore";
 
+const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+const hardlinkDesc = /Macintosh|Mac OS X/i.test(ua)
+  ? "Export once to timeline & APFS-hardlink into Albums/<Name>."
+  : /Windows/i.test(ua)
+  ? "Export once to timeline & NTFS-hardlink into Albums/<Name>."
+  : "Export once to timeline & hardlink into Albums/<Name>.";
+
 interface CheckpointInfo {
   completedCount: number;
   configMatches: boolean;
@@ -454,7 +461,7 @@ export function ProcessExportScreen() {
                     {
                       id: "hardlink",
                       title: "Link albums (0 extra space)",
-                      desc: "Export once to timeline & NTFS-hardlink into Albums/<Name>.",
+                      desc: hardlinkDesc,
                     },
                     {
                       id: "merge",

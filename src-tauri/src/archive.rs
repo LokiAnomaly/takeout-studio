@@ -350,6 +350,22 @@ pub fn is_zip_file(path: &Path) -> bool {
             .unwrap_or(false)
 }
 
+/// Returns true for macOS filesystem / archive metadata artifacts that should never be
+/// treated as user media or sidecars (`.DS_Store`, `._*` AppleDouble files, `__MACOSX/`).
+pub fn is_macos_metadata_artifact(path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if name == ".DS_Store" || name.starts_with("._") {
+            return true;
+        }
+    }
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .map(|s| s == "__MACOSX")
+            .unwrap_or(false)
+    })
+}
+
 pub fn is_tgz_file(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -525,6 +541,9 @@ pub fn collect_sources(
                 }
                 let full_path = entry.path();
                 let rel = full_path.strip_prefix(path).unwrap_or(&full_path);
+                if is_macos_metadata_artifact(rel) {
+                    continue;
+                }
                 let logical_path = normalize_logical_path(rel, root_name);
                 let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 entries.push(ArchiveEntry {
@@ -554,6 +573,9 @@ pub fn collect_sources(
                     Some(p) => p,
                     None => continue,
                 };
+                if is_macos_metadata_artifact(&safe_rel) {
+                    continue;
+                }
                 let logical_path = normalize_logical_path(&safe_rel, None);
                 let entry_name = zf.name().to_string();
                 let size = zf.size();
@@ -596,6 +618,9 @@ pub fn collect_sources(
                 let Some(safe_rel) = sanitize_tar_path(&raw_path) else {
                     continue;
                 };
+                if is_macos_metadata_artifact(&safe_rel) {
+                    continue;
+                }
                 let entry_name = raw_path.to_string_lossy().into_owned();
                 let logical_path = normalize_logical_path(&safe_rel, None);
                 let size = tar_entry.size();

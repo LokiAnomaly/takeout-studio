@@ -4,7 +4,7 @@
   <p><strong>A local-first desktop utility for Windows, macOS, and Linux that restores, audits, deduplicates, and exports Google Photos Takeout archives—straight from multiple folders, <code>.zip</code>, or <code>.tgz</code> / <code>.tar.gz</code> archives.</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-0.5.0-111111?style=flat-square" alt="Version 0.5.0" />
+    <img src="https://img.shields.io/badge/version-0.5.2-111111?style=flat-square" alt="Version 0.5.2" />
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-111111?style=flat-square" alt="Windows | macOS | Linux" />
     <img src="https://img.shields.io/badge/built%20with-Tauri%20v2%20%2B%20Rust-111111?style=flat-square" alt="Tauri v2 + Rust" />
     <img src="https://img.shields.io/badge/processing-100%25%20Offline-111111?style=flat-square" alt="100% Offline" />
@@ -140,20 +140,20 @@ flowchart LR
 Download the latest installer for your platform from [GitHub Releases](https://github.com/nuweshhh/takeout-studio/releases/latest):
 
 ### Windows (Windows 10 / 11 x64)
-- **NSIS Installer (Recommended):** `Takeout Studio_0.5.0_x64-setup.exe`
-- **MSI Package:** `Takeout Studio_0.5.0_x64_en-US.msi`
+- **NSIS Installer (Recommended):** `Takeout Studio_0.5.2_x64-setup.exe`
+- **MSI Package:** `Takeout Studio_0.5.2_x64_en-US.msi`
 - **ExifTool:** Bundled automatically inside the installer—no separate setup required.
 - *SmartScreen Note:* Because installers are not yet EV code-signed, Windows Defender SmartScreen may prompt on first run. Click **More info → Run anyway**.
 
 ### macOS (Apple Silicon & Intel)
-- **Apple Silicon (M1/M2/M3/M4):** `Takeout Studio_0.5.0_aarch64.dmg`
-- **Intel:** `Takeout Studio_0.5.0_x64.dmg`
+- **Apple Silicon (M1/M2/M3/M4):** `Takeout Studio_0.5.2_aarch64.dmg`
+- **Intel:** `Takeout Studio_0.5.2_x64.dmg`
 - **ExifTool:** Install once via Homebrew (`brew install exiftool`). Takeout Studio automatically checks `/opt/homebrew/bin/exiftool`, `/usr/local/bin/exiftool`, `/opt/local/bin/exiftool`, and `PATH`.
 - *Gatekeeper Note:* Because macOS builds are currently unsigned, right-click the app → **Open** (or remove quarantine via `xattr -cr "/Applications/Takeout Studio.app"`).
 
 ### Linux (x64)
-- **AppImage:** `Takeout Studio_0.5.0_amd64.AppImage` *(make executable with `chmod +x`)*
-- **Debian / Ubuntu:** `Takeout Studio_0.5.0_amd64.deb`
+- **AppImage:** `Takeout Studio_0.5.2_amd64.AppImage` *(make executable with `chmod +x`)*
+- **Debian / Ubuntu:** `Takeout Studio_0.5.2_amd64.deb`
 - **ExifTool:** Install via your distribution's package manager (e.g., `sudo apt install libimage-exiftool-perl` on Debian/Ubuntu or `sudo dnf install perl-Image-ExifTool` on Fedora).
 
 ### Uninstallation

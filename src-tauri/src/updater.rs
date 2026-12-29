@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::Command;
 use tauri::AppHandle;
 
@@ -53,24 +54,32 @@ fn select_platform_asset(assets: &[GithubAsset]) -> Option<String> {
             .filter(|a| a.name.to_ascii_lowercase().ends_with(".dmg"))
             .collect();
 
-        #[cfg(target_arch = "aarch64")]
-        let arch_match = dmgs.iter().find(|a| {
-            let n = a.name.to_ascii_lowercase();
-            n.contains("aarch64") || n.contains("arm64")
-        });
+        if dmgs.is_empty() {
+            return None;
+        }
 
-        #[cfg(target_arch = "x86_64")]
-        let arch_match = dmgs.iter().find(|a| {
-            let n = a.name.to_ascii_lowercase();
-            n.contains("x64") || n.contains("x86_64")
-        });
+        let arch_hints: &[&str] = if cfg!(target_arch = "aarch64") {
+            &[
+                "aarch64",
+                "arm64",
+                "apple-silicon",
+                "apple_silicon",
+                "apple.silicon",
+            ]
+        } else {
+            &["x64", "x86_64", "intel"]
+        };
 
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let arch_match: Option<&&GithubAsset> = None;
-
-        arch_match
-            .copied()
-            .or_else(|| dmgs.first().copied())
+        dmgs.iter()
+            .find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                arch_hints.iter().any(|hint| lower.contains(hint))
+            })
+            .or_else(|| {
+                dmgs.iter()
+                    .find(|a| a.name.to_ascii_lowercase().contains("universal"))
+            })
+            .or_else(|| dmgs.first())
             .map(|a| a.browser_download_url.clone())
     }
 
@@ -86,6 +95,22 @@ fn select_platform_asset(assets: &[GithubAsset]) -> Option<String> {
             })
             .map(|a| a.browser_download_url.clone())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn update_download_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        let downloads = PathBuf::from(home).join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+    }
+    std::env::temp_dir()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn update_download_dir() -> PathBuf {
+    std::env::temp_dir()
 }
 
 #[tauri::command]
@@ -131,6 +156,10 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
 
 #[tauri::command]
 pub async fn install_update(app: AppHandle, download_url: String) -> Result<(), String> {
+    if !download_url.starts_with("https://") {
+        return Err("Only HTTPS download URLs are allowed.".into());
+    }
+
     let client = reqwest::Client::builder()
         .user_agent("Takeout-Studio-Updater")
         .build()
@@ -150,11 +179,12 @@ pub async fn install_update(app: AppHandle, download_url: String) -> Result<(), 
     let filename = download_url
         .rsplit('/')
         .next()
+        .filter(|n| !n.is_empty())
         .unwrap_or("TakeoutStudio-update");
-    let temp_path = std::env::temp_dir().join(filename);
+    let target_path = update_download_dir().join(filename);
 
     let mut file =
-        File::create(&temp_path).map_err(|e| format!("Cannot save installer: {}", e))?;
+        File::create(&target_path).map_err(|e| format!("Cannot save installer: {}", e))?;
     file.write_all(&bytes)
         .map_err(|e| format!("Failed writing installer: {}", e))?;
     drop(file);
@@ -163,11 +193,11 @@ pub async fn install_update(app: AppHandle, download_url: String) -> Result<(), 
     {
         if filename.to_ascii_lowercase().ends_with(".msi") {
             Command::new("msiexec")
-                .args(["/i", &temp_path.to_string_lossy()])
+                .args(["/i", &target_path.to_string_lossy()])
                 .spawn()
                 .map_err(|e| format!("Failed to launch MSI installer: {}", e))?;
         } else {
-            Command::new(&temp_path)
+            Command::new(&target_path)
                 .spawn()
                 .map_err(|e| format!("Failed to launch installer: {}", e))?;
         }
@@ -177,18 +207,18 @@ pub async fn install_update(app: AppHandle, download_url: String) -> Result<(), 
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .arg(&temp_path)
+            .arg(&target_path)
             .spawn()
             .map_err(|e| format!("Failed to mount DMG installer: {}", e))?;
-        app.exit(0);
+        let _ = app;
     }
 
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
         if filename.to_ascii_lowercase().ends_with(".appimage") {
-            let _ = std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o755));
-            let dir = temp_path
+            let _ = std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o755));
+            let dir = target_path
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new("/tmp"));
             Command::new("xdg-open")
@@ -197,7 +227,7 @@ pub async fn install_update(app: AppHandle, download_url: String) -> Result<(), 
                 .map_err(|e| format!("Failed to reveal AppImage: {}", e))?;
         } else {
             Command::new("xdg-open")
-                .arg(&temp_path)
+                .arg(&target_path)
                 .spawn()
                 .map_err(|e| format!("Failed to open package: {}", e))?;
         }

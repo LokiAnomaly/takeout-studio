@@ -3,6 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { Download, Loader2, Sparkles, X } from "lucide-react";
 import type { UpdateInfo } from "../store/useWorkspaceStore";
 
+const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+const isMac = /Macintosh|Mac OS X/i.test(ua);
+const isLinux = /Linux/i.test(ua) && !/Android/i.test(ua);
+
 interface UpdateModalProps {
   info: UpdateInfo;
   onClose: () => void;
@@ -78,7 +82,10 @@ function renderChangelog(markdown: string): ReactNode[] {
       );
     } else if (line.startsWith("- ") || line.startsWith("* ")) {
       listItems.push(
-        <li key={idx} className="text-xs leading-relaxed text-[var(--text-secondary)]">
+        <li
+          key={idx}
+          className="text-xs leading-relaxed text-[var(--text-secondary)]"
+        >
           {renderInline(line.slice(2))}
         </li>
       );
@@ -95,7 +102,10 @@ function renderChangelog(markdown: string): ReactNode[] {
     } else {
       flushList(`ul-${idx}`);
       elements.push(
-        <p key={idx} className="text-xs leading-relaxed text-[var(--text-secondary)] my-1.5">
+        <p
+          key={idx}
+          className="text-xs leading-relaxed text-[var(--text-secondary)] my-1.5"
+        >
           {renderInline(line)}
         </p>
       );
@@ -121,11 +131,20 @@ export function UpdateModal({ info, onClose }: UpdateModalProps) {
     setError(null);
     try {
       await invoke("install_update", { downloadUrl: info.downloadUrl });
+      onClose();
     } catch (err) {
       setError(String(err));
       setInstalling(false);
     }
   };
+
+  const downloadingLabel = isMac
+    ? "Downloading DMG..."
+    : isLinux
+    ? "Downloading update..."
+    : "Downloading installer...";
+
+  const actionLabel = isMac || isLinux ? "Download update" : "Update now";
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4">
@@ -141,7 +160,7 @@ export function UpdateModal({ info, onClose }: UpdateModalProps) {
           {!installing && (
             <button
               onClick={onClose}
-              className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
+              className="p-1 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
               aria-label="Close"
             >
               <X className="w-4 h-4" />
@@ -152,7 +171,8 @@ export function UpdateModal({ info, onClose }: UpdateModalProps) {
         {/* Changelog Body */}
         <div className="px-5 py-4 space-y-3">
           <p className="text-xs text-[var(--text-muted)]">
-            You are currently on <span className="font-mono">v{info.currentVersion}</span>.
+            You are currently on{" "}
+            <span className="font-mono">v{info.currentVersion}</span>.
           </p>
 
           <div className="max-h-72 overflow-y-auto rounded-xl border border-white/10 bg-black/25 p-4">
@@ -167,24 +187,24 @@ export function UpdateModal({ info, onClose }: UpdateModalProps) {
           <button
             onClick={onClose}
             disabled={installing}
-            className="px-3.5 py-2 rounded-lg text-xs font-medium border border-white/15 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-white/5 transition-colors disabled:opacity-50"
+            className="px-3.5 py-2 rounded-lg text-xs font-medium border border-white/15 text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-white/5 transition-colors disabled:opacity-50 cursor-pointer"
           >
             Later
           </button>
           <button
             onClick={handleUpdate}
             disabled={installing}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[var(--text-primary)] text-[var(--bg-canvas)] hover:opacity-90 transition-opacity disabled:opacity-60"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[var(--text-primary)] text-[var(--bg-canvas)] hover:opacity-90 transition-opacity disabled:opacity-60 cursor-pointer"
           >
             {installing ? (
               <>
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                Downloading installer...
+                {downloadingLabel}
               </>
             ) : (
               <>
                 <Download className="w-3.5 h-3.5" />
-                Update now
+                {actionLabel}
               </>
             )}
           </button>

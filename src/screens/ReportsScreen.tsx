@@ -9,6 +9,13 @@ import {
 } from "lucide-react";
 import { useWorkspaceStore } from "../store/useWorkspaceStore";
 
+const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+const openFolderLabel = /Macintosh|Mac OS X/i.test(ua)
+  ? "Open in Finder"
+  : /Windows/i.test(ua)
+  ? "Open in Explorer"
+  : "Open folder";
+
 export function ReportsScreen() {
   const {
     processReport,
@@ -95,7 +102,13 @@ export function ReportsScreen() {
           </span>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+        <div
+          className={`grid grid-cols-2 gap-3 ${
+            processReport.resumedCount
+              ? "sm:grid-cols-3 lg:grid-cols-6"
+              : "sm:grid-cols-5"
+          }`}
+        >
           {[
             {
               label: "Files exported",
@@ -164,7 +177,7 @@ export function ReportsScreen() {
               className="px-3.5 py-2 rounded-xl text-xs font-medium bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90 flex items-center gap-2 cursor-pointer"
             >
               <FolderOpen className="w-3.5 h-3.5" />
-              <span>Open in Explorer</span>
+              <span>{openFolderLabel}</span>
             </button>
           </div>
         </div>

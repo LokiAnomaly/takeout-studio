@@ -38,6 +38,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
+      - name: Fetch pure-Perl ExifTool for macOS bundle
+        if: runner.os == 'macOS'
+        run: |
+          git clone --depth 1 https://github.com/exiftool/exiftool.git /tmp/exiftool-src
+          mkdir -p src-tauri/resources/exiftool
+          cp /tmp/exiftool-src/exiftool src-tauri/resources/exiftool/exiftool
+          cp -R /tmp/exiftool-src/lib src-tauri/resources/exiftool/lib
+          cp /tmp/exiftool-src/LICENSE src-tauri/resources/exiftool/LICENSE
+          chmod +x src-tauri/resources/exiftool/exiftool
+          /usr/bin/perl src-tauri/resources/exiftool/exiftool -ver
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:

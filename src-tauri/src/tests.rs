@@ -11,6 +11,8 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::time::UNIX_EPOCH;
 use tar::{Builder as TarBuilder, Header as TarHeader};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
@@ -107,8 +109,12 @@ fn detects_trash_folders_across_locales() {
 #[test]
 fn resolves_gps_timezones_and_historical_dst() {
     // 2023-11-14 22:13:20 UTC in Kolkata (IST +05:30) -> 2023-11-15 03:43:20
-    let ist = timezone::resolve_utc_timestamp(1_700_000_000, Some((22.5726, 88.3639)), "gps_then_local")
-        .unwrap();
+    let ist = timezone::resolve_utc_timestamp(
+        1_700_000_000,
+        Some((22.5726, 88.3639)),
+        "gps_then_local",
+    )
+    .unwrap();
     assert_eq!(ist.offset.as_deref(), Some("+05:30"));
     assert_eq!(
         (ist.local_dt.day(), ist.local_dt.hour(), ist.local_dt.minute()),
@@ -116,16 +122,22 @@ fn resolves_gps_timezones_and_historical_dst() {
     );
 
     // Summer in New York (EDT -04:00): 2023-07-15 16:00:00 UTC -> 12:00:00 local
-    let ny_summer =
-        timezone::resolve_utc_timestamp(1_689_436_800, Some((40.7128, -74.0060)), "gps_then_local")
-            .unwrap();
+    let ny_summer = timezone::resolve_utc_timestamp(
+        1_689_436_800,
+        Some((40.7128, -74.0060)),
+        "gps_then_local",
+    )
+    .unwrap();
     assert_eq!(ny_summer.offset.as_deref(), Some("-04:00"));
     assert_eq!(ny_summer.local_dt.hour(), 12);
 
     // Winter in New York (EST -05:00): 2023-01-15 16:00:00 UTC -> 11:00:00 local
-    let ny_winter =
-        timezone::resolve_utc_timestamp(1_673_798_400, Some((40.7128, -74.0060)), "gps_then_local")
-            .unwrap();
+    let ny_winter = timezone::resolve_utc_timestamp(
+        1_673_798_400,
+        Some((40.7128, -74.0060)),
+        "gps_then_local",
+    )
+    .unwrap();
     assert_eq!(ny_winter.offset.as_deref(), Some("-05:00"));
     assert_eq!(ny_winter.local_dt.hour(), 11);
 
@@ -436,4 +448,85 @@ fn checkpoint_recovers_from_truncated_crash_line_and_detects_config_changes() {
     assert!(!checkpoint::checkpoint_path(&temp_dir).exists());
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn ignores_macos_metadata_artifacts_in_folders_and_zips() {
+    assert!(archive::is_macos_metadata_artifact(Path::new(".DS_Store")));
+    assert!(archive::is_macos_metadata_artifact(Path::new(
+        "Takeout/Google Photos/.DS_Store"
+    )));
+    assert!(archive::is_macos_metadata_artifact(Path::new(
+        "Takeout/Google Photos/._IMG_0001.jpg"
+    )));
+    assert!(archive::is_macos_metadata_artifact(Path::new(
+        "__MACOSX/Takeout/Google Photos/IMG_0001.jpg"
+    )));
+    assert!(!archive::is_macos_metadata_artifact(Path::new(
+        "Takeout/Google Photos/IMG_0001.jpg"
+    )));
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "takeout_studio_macos_junk_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let photos_dir = temp_dir.join("Takeout/Google Photos/Photos from 2024");
+    fs::create_dir_all(&photos_dir).unwrap();
+
+    fs::write(photos_dir.join("IMG_0001.jpg"), sample_jpeg_bytes(7)).unwrap();
+    fs::write(
+        photos_dir.join("IMG_0001.jpg.supplemental-metadata.json"),
+        br#"{"photoTakenTime":{"timestamp":"1700000000"}}"#,
+    )
+    .unwrap();
+    fs::write(photos_dir.join(".DS_Store"), b"junk").unwrap();
+    fs::write(photos_dir.join("._IMG_0001.jpg"), b"appledouble").unwrap();
+
+    let macosx_dir = temp_dir.join("__MACOSX/Takeout/Google Photos");
+    fs::create_dir_all(&macosx_dir).unwrap();
+    fs::write(macosx_dir.join("IMG_0001.jpg"), b"resourcefork").unwrap();
+
+    let summary = scanner::scan_sources(&[temp_dir.to_string_lossy().into_owned()])
+        .expect("Folder scan should succeed");
+
+    assert_eq!(summary.photos_found, 1);
+    assert_eq!(summary.ready_to_process, 1);
+    assert_eq!(summary.corrupted_files_found, 0);
+    assert_eq!(summary.ignored_files, 0);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn stamps_macos_creation_and_modification_timestamps() {
+    let temp_file = std::env::temp_dir().join(format!(
+        "takeout_studio_times_{}.jpg",
+        std::process::id()
+    ));
+    fs::write(&temp_file, sample_jpeg_bytes(11)).unwrap();
+
+    let target_ts: i64 = 1_609_459_200; // 2021-01-01 00:00:00 UTC
+    let resolved = timezone::resolve_utc_timestamp(target_ts, None, "utc").unwrap();
+    processor::apply_os_file_times(&temp_file, &resolved);
+
+    let meta = fs::metadata(&temp_file).unwrap();
+    let modified = meta
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let created = meta
+        .created()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    assert_eq!(modified, target_ts);
+    assert_eq!(created, target_ts);
+
+    let _ = fs::remove_file(&temp_file);
 }

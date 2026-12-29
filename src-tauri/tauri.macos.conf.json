@@ -1,0 +1,29 @@
+{
+  "app": {
+    "windows": [
+      {
+        "title": "Takeout Studio",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "decorations": true,
+        "transparent": false,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 16,
+          "y": 19
+        }
+      }
+    ]
+  },
+  "bundle": {
+    "resources": [
+      "resources/exiftool/**/*"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    }
+  }
+}
