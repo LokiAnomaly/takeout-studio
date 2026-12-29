@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 pub const CHECKPOINT_FILENAME: &str = ".takeout-studio-checkpoint.jsonl";
@@ -43,6 +43,26 @@ pub fn checkpoint_path(out_root: &Path) -> PathBuf {
     out_root.join(CHECKPOINT_FILENAME)
 }
 
+/// Validates that a stored checkpoint destination path is a safe relative path
+/// containing only normal path segments (no `..`, root, drive/UNC prefix, or control chars).
+pub fn is_safe_relative_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains(['\0', '\r', '\n']) {
+        return false;
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut has_component = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => has_component = true,
+            _ => return false,
+        }
+    }
+    has_component
+}
+
 /// Canonical per-entry key combining normalized logical path and byte size.
 pub fn entry_key(logical_path: &Path, size: u64) -> String {
     let norm = logical_path.to_string_lossy().replace('\\', "/");
@@ -72,8 +92,9 @@ pub fn compute_config_hash(d: &ReviewDecisions) -> String {
 
 /// Reads an existing checkpoint, ignores any truncated/corrupted trailing line
 /// from a hard power cut, and retains only entries whose exported file still exists
-/// on disk with the expected byte size.
+/// inside `out_root` with the expected byte size.
 pub fn load_valid_checkpoint(out_root: &Path) -> Option<LoadedCheckpoint> {
+    let canon_root = fs::canonicalize(out_root).ok()?;
     let path = checkpoint_path(out_root);
     let file = File::open(&path).ok()?;
     let reader = BufReader::new(file);
@@ -108,17 +129,26 @@ pub fn load_valid_checkpoint(out_root: &Path) -> Option<LoadedCheckpoint> {
                 if seen_keys.contains(&entry.key) {
                     continue;
                 }
+                if !is_safe_relative_path(&entry.dest_rel) {
+                    continue;
+                }
                 let full_dest = out_root.join(&entry.dest_rel);
-                let Ok(meta) = fs::metadata(&full_dest) else {
+                let Ok(canon_dest) = fs::canonicalize(&full_dest) else {
+                    continue;
+                };
+                if !canon_dest.starts_with(&canon_root) {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(&canon_dest) else {
                     continue;
                 };
                 if !meta.is_file() {
                     continue;
                 }
-                if let Some(expected_size) = entry.dest_size {
-                    if meta.len() != expected_size {
-                        continue;
-                    }
+                if let Some(expected_size) = entry.dest_size
+                    && meta.len() != expected_size
+                {
+                    continue;
                 }
                 seen_keys.insert(entry.key.clone());
                 entries.push(entry);
@@ -202,7 +232,7 @@ impl CheckpointWriter {
             writer.flush()?;
         }
 
-        let _ = file.sync_data();
+        file.sync_data()?;
 
         Ok(Self {
             state: Mutex::new(WriterState {
@@ -221,12 +251,21 @@ impl CheckpointWriter {
         dest: &Path,
         metadata_written: bool,
         hardlinks: u64,
-    ) {
-        let dest_rel = dest
-            .strip_prefix(out_root)
-            .unwrap_or(dest)
-            .to_string_lossy()
-            .replace('\\', "/");
+    ) -> io::Result<()> {
+        let rel_path = dest.strip_prefix(out_root).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Checkpoint destination lies outside output directory",
+            )
+        })?;
+        let dest_rel = rel_path.to_string_lossy().replace('\\', "/");
+        if !is_safe_relative_path(&dest_rel) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Checkpoint destination path is not a safe relative path",
+            ));
+        }
+
         let dest_size = fs::metadata(dest).map(|m| m.len()).ok();
 
         let rec = CheckpointRecord::Done(DoneEntry {
@@ -237,36 +276,44 @@ impl CheckpointWriter {
             hardlinks,
         });
 
-        let Ok(mut line) = serde_json::to_string(&rec) else {
-            return;
-        };
+        let mut line = serde_json::to_string(&rec).map_err(io::Error::other)?;
         line.push('\n');
 
-        if let Ok(mut guard) = self.state.lock() {
-            if guard.file.write_all(line.as_bytes()).is_ok() {
-                guard.pending_since_sync += 1;
-                if guard.pending_since_sync >= SYNC_EVERY_N_RECORDS {
-                    let _ = guard.file.sync_data();
-                    guard.pending_since_sync = 0;
-                }
-            }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Checkpoint lock poisoned"))?;
+
+        guard.file.write_all(line.as_bytes())?;
+        guard.pending_since_sync += 1;
+
+        if guard.pending_since_sync >= SYNC_EVERY_N_RECORDS {
+            guard.file.sync_data()?;
+            guard.pending_since_sync = 0;
         }
+
+        Ok(())
     }
 
     /// Explicitly flushes and syncs any pending checkpoint lines to disk.
-    pub fn flush_and_sync(&self) {
-        if let Ok(mut guard) = self.state.lock() {
-            let _ = guard.file.flush();
-            if guard.pending_since_sync > 0 {
-                let _ = guard.file.sync_data();
-                guard.pending_since_sync = 0;
-            }
+    pub fn flush_and_sync(&self) -> io::Result<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("Checkpoint lock poisoned"))?;
+
+        guard.file.flush()?;
+        if guard.pending_since_sync > 0 {
+            guard.file.sync_data()?;
+            guard.pending_since_sync = 0;
         }
+
+        Ok(())
     }
 }
 
 impl Drop for CheckpointWriter {
     fn drop(&mut self) {
-        self.flush_and_sync();
+        let _ = self.flush_and_sync();
     }
 }

@@ -361,10 +361,10 @@ pub fn is_zip_file(path: &Path) -> bool {
 /// Returns true for macOS filesystem / archive metadata artifacts that should never be
 /// treated as user media or sidecars (`.DS_Store`, `._*` AppleDouble files, `__MACOSX/`).
 pub fn is_macos_metadata_artifact(path: &Path) -> bool {
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        if name == ".DS_Store" || name.starts_with("._") {
-            return true;
-        }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && (name == ".DS_Store" || name.starts_with("._"))
+    {
+        return true;
     }
     path.components().any(|c| {
         c.as_os_str()
@@ -503,7 +503,11 @@ pub fn format_source_label(
         parts.push(format!(
             "{} {}",
             folder_count,
-            if folder_count == 1 { "folder" } else { "folders" }
+            if folder_count == 1 {
+                "folder"
+            } else {
+                "folders"
+            }
         ));
     }
     if zip_count > 0 {
@@ -570,8 +574,7 @@ pub fn collect_sources(
             }
         } else if is_zip_file(path) {
             zip_count += 1;
-            let file =
-                File::open(path).map_err(|e| format!("Cannot open ZIP '{}': {}", raw, e))?;
+            let file = File::open(path).map_err(|e| format!("Cannot open ZIP '{}': {}", raw, e))?;
             let reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
             let mut archive = ZipArchive::new(reader)
                 .map_err(|e| format!("Invalid or corrupted ZIP '{}': {}", raw, e))?;
@@ -610,8 +613,7 @@ pub fn collect_sources(
             }
         } else if is_tgz_file(path) {
             tgz_count += 1;
-            let file =
-                File::open(path).map_err(|e| format!("Cannot open TGZ '{}': {}", raw, e))?;
+            let file = File::open(path).map_err(|e| format!("Cannot open TGZ '{}': {}", raw, e))?;
             let reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
             let gz = GzDecoder::new(reader);
             let mut archive = TarArchive::new(gz);
@@ -623,8 +625,8 @@ pub fn collect_sources(
             let mut chunk_buf = [0u8; 131_072];
 
             for (entry_index, entry_res) in tar_entries.enumerate() {
-                let mut tar_entry = entry_res
-                    .map_err(|e| format!("Corrupted entry in TGZ '{}': {}", raw, e))?;
+                let mut tar_entry =
+                    entry_res.map_err(|e| format!("Corrupted entry in TGZ '{}': {}", raw, e))?;
                 if !tar_entry.header().entry_type().is_file() {
                     continue;
                 }
@@ -689,10 +691,8 @@ pub fn collect_sources(
                             }
                         }
 
-                        if !read_failed {
-                            if let Some(h) = hasher {
-                                precomputed_hash = Some(*h.finalize().as_bytes());
-                            }
+                        if !read_failed && let Some(h) = hasher {
+                            precomputed_hash = Some(*h.finalize().as_bytes());
                         }
 
                         if compute_audits {

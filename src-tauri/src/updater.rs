@@ -55,9 +55,7 @@ pub(crate) fn is_trusted_download_url(url: &reqwest::Url) -> bool {
     matches!(
         url.host_str(),
         Some(
-            "github.com"
-                | "objects.githubusercontent.com"
-                | "release-assets.githubusercontent.com"
+            "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
         )
     )
 }
@@ -213,7 +211,10 @@ fn unique_download_paths(asset_name: &str) -> (PathBuf, PathBuf) {
         .unwrap_or(0);
     let pid = std::process::id();
 
-    let part_path = dir.join(format!("takeout-studio-{}-{}-{}.part", pid, nonce, safe_name));
+    let part_path = dir.join(format!(
+        "takeout-studio-{}-{}-{}.part",
+        pid, nonce, safe_name
+    ));
 
     #[cfg(target_os = "macos")]
     let final_path = {
@@ -272,8 +273,8 @@ async fn fetch_expected_sha256(
         buf.extend_from_slice(&chunk);
     }
 
-    let text = String::from_utf8(buf)
-        .map_err(|_| "SHA256SUMS.txt is not valid UTF-8.".to_string())?;
+    let text =
+        String::from_utf8(buf).map_err(|_| "SHA256SUMS.txt is not valid UTF-8.".to_string())?;
 
     parse_expected_sha256(&text, asset_name).ok_or_else(|| {
         format!(
@@ -284,9 +285,7 @@ async fn fetch_expected_sha256(
 }
 
 #[tauri::command]
-pub async fn check_for_update(
-    state: State<'_, VerifiedUpdateState>,
-) -> Result<UpdateInfo, String> {
+pub async fn check_for_update(state: State<'_, VerifiedUpdateState>) -> Result<UpdateInfo, String> {
     let current_str = env!("CARGO_PKG_VERSION").to_string();
 
     let client = reqwest::Client::builder()
@@ -314,13 +313,12 @@ pub async fn check_for_update(
 
     let has_update = latest_ver > current_ver;
     let selected_asset = select_platform_asset(&release.assets);
-    let checksums_url = select_checksums_asset(&release.assets)
-        .and_then(|a| {
-            reqwest::Url::parse(&a.browser_download_url)
-                .ok()
-                .filter(is_trusted_download_url)
-                .map(|_| a.browser_download_url.clone())
-        });
+    let checksums_url = select_checksums_asset(&release.assets).and_then(|a| {
+        reqwest::Url::parse(&a.browser_download_url)
+            .ok()
+            .filter(is_trusted_download_url)
+            .map(|_| a.browser_download_url.clone())
+    });
 
     let verified = if has_update {
         selected_asset.and_then(|asset| {
@@ -366,7 +364,9 @@ pub async fn install_update(
         .lock()
         .map_err(|_| "Updater state lock poisoned.".to_string())?
         .clone()
-        .ok_or_else(|| "No verified update available. Please check for updates again.".to_string())?;
+        .ok_or_else(|| {
+            "No verified update available. Please check for updates again.".to_string()
+        })?;
 
     let checksums_url = verified.checksums_url.as_deref().ok_or_else(|| {
         "Release is missing SHA256SUMS.txt verification file. Please download manually from GitHub Releases."

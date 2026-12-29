@@ -150,7 +150,10 @@ fn resolve_existing_canonical(target: &Path) -> PathBuf {
     target.to_path_buf()
 }
 
-pub(crate) fn find_best_mount_disk<'a>(disks: &'a Disks, target: &Path) -> Option<&'a sysinfo::Disk> {
+pub(crate) fn find_best_mount_disk<'a>(
+    disks: &'a Disks,
+    target: &Path,
+) -> Option<&'a sysinfo::Disk> {
     #[cfg(windows)]
     {
         let target_str = target.to_string_lossy().to_ascii_lowercase();

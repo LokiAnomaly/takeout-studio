@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { installUpdate, openUrl } from "../api";
 import { Download, Loader2 } from "lucide-react";
 import type { UpdateInfo } from "../store/useWorkspaceStore";
 import { Dialog, Button, Banner } from "./ui";
@@ -124,7 +124,7 @@ export function UpdateModal({ info, onClose }: UpdateModalProps) {
   const handleUpdate = async () => {
     if (!info.downloadUrl) {
       try {
-        await invoke("open_url", { url: info.releaseUrl });
+        await openUrl(info.releaseUrl);
         onClose();
       } catch (err) {
         setError(String(err));
@@ -135,7 +135,7 @@ export function UpdateModal({ info, onClose }: UpdateModalProps) {
     setInstalling(true);
     setError(null);
     try {
-      await invoke("install_update");
+      await installUpdate();
       onClose();
     } catch (err) {
       setError(String(err));

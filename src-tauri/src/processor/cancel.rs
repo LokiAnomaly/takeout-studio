@@ -37,30 +37,37 @@ pub struct ExportCancelState {
 impl ExportCancelState {
     /// Registers a fresh export session and returns its isolated `CancelToken`
     /// along with an RAII guard that clears the active entry on completion or panic.
-    pub fn begin_session(&self) -> (CancelToken, SessionGuard) {
-        let session_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let token = CancelToken::new();
+    /// Returns an error if another export session is already running.
+    pub fn begin_session(&self) -> Result<(CancelToken, SessionGuard), String> {
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| "Export session lock poisoned.".to_string())?;
 
-        if let Ok(mut guard) = self.active.lock() {
-            *guard = Some((session_id, token.clone()));
+        if guard.is_some() {
+            return Err("An export is already running.".into());
         }
 
-        (
+        let session_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let token = CancelToken::new();
+        *guard = Some((session_id, token.clone()));
+
+        Ok((
             token,
             SessionGuard {
                 session_id,
                 active: Arc::clone(&self.active),
             },
-        )
+        ))
     }
 
     /// Signals cancellation on the active export session, if one is running.
     pub fn cancel_active(&self) -> bool {
-        if let Ok(guard) = self.active.lock() {
-            if let Some((_, token)) = guard.as_ref() {
-                token.cancel();
-                return true;
-            }
+        if let Ok(guard) = self.active.lock()
+            && let Some((_, token)) = guard.as_ref()
+        {
+            token.cancel();
+            return true;
         }
         false
     }
@@ -73,10 +80,10 @@ pub struct SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.active.lock() {
-            if guard.as_ref().is_some_and(|(id, _)| *id == self.session_id) {
-                *guard = None;
-            }
+        if let Ok(mut guard) = self.active.lock()
+            && guard.as_ref().is_some_and(|(id, _)| *id == self.session_id)
+        {
+            *guard = None;
         }
     }
 }

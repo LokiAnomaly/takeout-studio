@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn album_folder_name(logical_path: &Path) -> Option<String> {
     let parent = logical_path.parent()?;
@@ -58,10 +58,7 @@ pub(crate) fn ensure_parent_dir(
     Ok(())
 }
 
-pub(crate) fn reserve_unique_dest(
-    desired: PathBuf,
-    reserved: &Mutex<HashSet<PathBuf>>,
-) -> PathBuf {
+pub(crate) fn reserve_unique_dest(desired: PathBuf, reserved: &Mutex<HashSet<PathBuf>>) -> PathBuf {
     let mut guard = reserved.lock().unwrap();
     if !guard.contains(&desired) && !desired.exists() {
         guard.insert(desired.clone());
@@ -106,10 +103,10 @@ pub(crate) fn compute_desired_dest(
 
     match decisions.output_mode.as_str() {
         "year_month" => {
-            if decisions.album_mode == "keep_separate" {
-                if let Some(album) = album_name {
-                    return out_root.join("Albums").join(album).join(file_name);
-                }
+            if decisions.album_mode == "keep_separate"
+                && let Some(album) = album_name
+            {
+                return out_root.join("Albums").join(album).join(file_name);
             }
             if let Some(t) = ts {
                 out_root
@@ -121,10 +118,10 @@ pub(crate) fn compute_desired_dest(
             }
         }
         "flat" => {
-            if decisions.album_mode == "keep_separate" {
-                if let Some(album) = album_name {
-                    return out_root.join("Albums").join(album).join(file_name);
-                }
+            if decisions.album_mode == "keep_separate"
+                && let Some(album) = album_name
+            {
+                return out_root.join("Albums").join(album).join(file_name);
             }
             out_root.join(file_name)
         }

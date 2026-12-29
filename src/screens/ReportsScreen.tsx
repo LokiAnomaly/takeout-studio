@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { checkPreflight, openFolder } from "../api";
 import {
   FolderOpen,
   Download,
@@ -85,11 +85,7 @@ export function ReportsScreen() {
     }
 
     let cancelled = false;
-    invoke<PreflightInfo>("check_preflight", {
-      sourcePaths: retryParams.sourcePaths,
-      outputPath: retryParams.outputPath,
-      decisions: retryParams.decisions,
-    })
+    checkPreflight({ sourcePaths: retryParams.sourcePaths, outputPath: retryParams.outputPath, decisions: retryParams.decisions })
       .then((info) => {
         if (!cancelled) setRetryPreflight(info);
       })
@@ -252,7 +248,7 @@ export function ReportsScreen() {
     if (!processReport) return;
     setOpenError(null);
     try {
-      await invoke("open_folder", { path: processReport.outputPath });
+      await openFolder(processReport.outputPath);
     } catch (err) {
       setOpenError(
         typeof err === "string"

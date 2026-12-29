@@ -1,5 +1,9 @@
 import { create } from "zustand";
-import { invoke } from "@tauri-apps/api/core";
+import {
+  scanTakeout,
+  startExport,
+  cancelExport as invokeCancelExport,
+} from "../api";
 import type { BannerTone } from "../components/ui/Banner";
 
 export type NavSection =
@@ -463,9 +467,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     set({ isScanning: true, scanError: null });
 
     try {
-      const summary = await invoke<ScanSummary>("scan_takeout", {
-        paths: pathsToScan,
-      });
+      const summary = await scanTakeout(pathsToScan);;
       set((s) => ({
         scanSummary: summary,
         selectedPaths:
@@ -544,7 +546,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     });
 
     try {
-      const report = await invoke<ProcessReport>("start_export", {
+      const report = await startExport({
         sourcePaths: params.sourcePaths,
         outputPath: params.outputPath,
         decisions: params.decisions,
@@ -623,7 +625,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     if (!isProcessing || isCancelling) return;
     set({ isCancelling: true });
     try {
-      await invoke("cancel_export");
+      await invokeCancelExport();;
     } catch (err) {
       set({
         isCancelling: false,

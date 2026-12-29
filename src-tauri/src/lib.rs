@@ -62,7 +62,7 @@ async fn start_export(
     };
 
     let should_resume = resume.unwrap_or(false);
-    let (cancel_token, session_guard) = cancel_state.begin_session();
+    let (cancel_token, session_guard) = cancel_state.begin_session()?;
 
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = session_guard;

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { invoke } from "@tauri-apps/api/core";
+import { checkPreflight } from "../api";
 import {
   Play,
   Square,
@@ -118,11 +118,7 @@ export function ProcessExportScreen() {
     }
 
     let cancelled = false;
-    invoke<PreflightInfo>("check_preflight", {
-      sourcePaths: resolvedSources,
-      outputPath,
-      decisions: decisionsPayload,
-    })
+    checkPreflight({ sourcePaths: resolvedSources, outputPath, decisions: decisionsPayload })
       .then((info) => {
         if (cancelled) return;
         setPreflight(info);

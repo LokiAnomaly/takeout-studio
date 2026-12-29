@@ -6,11 +6,16 @@ mod paths;
 mod progress;
 mod queue;
 
-pub use cancel::{CancelToken, ExportCancelState, SessionGuard};
-pub use exiftool::validate_exiftool_args;
-pub use output::{album_folder_name, create_album_hardlink};
-pub use paths::validate_source_dest_overlap;
+pub use cancel::{CancelToken, ExportCancelState};
+pub use output::album_folder_name;
 pub use progress::{ProgressSink, TauriProgressSink};
+
+#[cfg(test)]
+pub use exiftool::validate_exiftool_args;
+#[cfg(test)]
+pub use output::create_album_hardlink;
+#[cfg(test)]
+pub use paths::validate_source_dest_overlap;
 
 #[cfg(target_os = "macos")]
 pub(crate) use paths::apply_os_file_times;
@@ -23,21 +28,21 @@ use crate::matcher::{self, DetailedMatch};
 use crate::models::{
     PreflightInfo, ProcessErrorItem, ProcessProgress, ProcessReport, ReviewDecisions,
 };
-use crate::timezone;
+use crate::timezone::{self, ResolvedTimestamp};
 use flate2::read::GzDecoder;
-use metadata::{parse_sidecar_raw, ParsedMetadata};
+use metadata::{ParsedMetadata, parse_sidecar_raw};
 use output::{
-    compute_desired_dest, ensure_parent_dir, materialize_album_links, reserve_unique_dest,
-    AlbumLink,
+    AlbumLink, compute_desired_dest, ensure_parent_dir, materialize_album_links,
+    reserve_unique_dest,
 };
-use progress::{ProgressCtx, PER_FILE_WORK_OVERHEAD};
+use progress::{PER_FILE_WORK_OVERHEAD, ProgressCtx};
 use queue::{ReaderGuard, TgzPostTask, TgzQueue};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use sysinfo::Disks;
@@ -83,6 +88,47 @@ struct ExportJob {
     checkpoint_key: String,
     metadata: Option<ParsedMetadata>,
     album_links: Vec<AlbumLink>,
+}
+
+fn resolve_dest_timestamp(job: &ExportJob, header: &[u8]) -> (bool, Option<ResolvedTimestamp>) {
+    let preserve_exif = job
+        .metadata
+        .as_ref()
+        .map(|m| m.should_preserve_existing_exif(&job.entry.logical_path, header))
+        .unwrap_or(false);
+
+    if preserve_exif {
+        let embedded_ts = dates::read_embedded_exif_from_bytes(header)
+            .and_then(|e| e.datetime)
+            .map(timezone::resolve_local_filename_timestamp);
+        (true, embedded_ts)
+    } else {
+        (
+            false,
+            job.metadata.as_ref().and_then(|m| m.timestamp.clone()),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_checkpoint_entry(
+    cw: &CheckpointWriter,
+    key: &str,
+    out_root: &Path,
+    dest: &Path,
+    metadata_written: bool,
+    hardlinks: u64,
+    ckpt_err_logged: &AtomicBool,
+    errors: &Mutex<Vec<ProcessErrorItem>>,
+) {
+    if let Err(e) = cw.record(key, out_root, dest, metadata_written, hardlinks)
+        && !ckpt_err_logged.swap(true, Ordering::SeqCst)
+    {
+        errors.lock().unwrap().push(ProcessErrorItem {
+            file: checkpoint::CHECKPOINT_FILENAME.into(),
+            reason: format!("Checkpoint write failed (resume may be incomplete): {}", e),
+        });
+    }
 }
 
 pub fn run_export_sources(
@@ -138,12 +184,21 @@ pub fn run_export_with_sink(
         eta_seconds: None,
     });
 
-    // Load verified checkpoint entries when resuming; otherwise clear stale checkpoint
+    // Enforce backend checkpoint configuration hash when resuming; otherwise clear stale checkpoint
     let config_hash = checkpoint::compute_config_hash(decisions);
     let seed_entries = if resume {
-        checkpoint::load_valid_checkpoint(out_root)
-            .map(|c| c.entries)
-            .unwrap_or_default()
+        match checkpoint::load_valid_checkpoint(out_root) {
+            Some(loaded) if !loaded.config_hash.is_empty() && loaded.config_hash == config_hash => {
+                loaded.entries
+            }
+            Some(_) => {
+                return Err(
+                    "Checkpoint configuration does not match current export settings. Start fresh or restore the previous settings."
+                        .into(),
+                );
+            }
+            None => Vec::new(),
+        }
     } else {
         checkpoint::remove_checkpoint(out_root);
         Vec::new()
@@ -223,29 +278,30 @@ pub fn run_export_with_sink(
             };
 
             let mut seen_albums: HashSet<String> = HashSet::new();
-            if use_hardlinks {
-                if let Some(a) = album_folder_name(&media_entries[primary_idx].logical_path) {
-                    seen_albums.insert(a);
-                }
+            if use_hardlinks
+                && let Some(a) = album_folder_name(&media_entries[primary_idx].logical_path)
+            {
+                seen_albums.insert(a);
             }
 
             for idx in eligible {
                 if idx == primary_idx {
                     continue;
                 }
-                if use_hardlinks {
-                    if let Some(album_name) = album_folder_name(&media_entries[idx].logical_path) {
-                        if seen_albums.insert(album_name.clone()) {
-                            links_by_primary.entry(primary_idx).or_default().push(
-                                AlbumLink {
-                                    album_name,
-                                    logical_path: media_entries[idx].logical_path.clone(),
-                                },
-                            );
-                        }
-                        skip_indices.insert(idx);
-                        continue;
+                if use_hardlinks
+                    && let Some(album_name) = album_folder_name(&media_entries[idx].logical_path)
+                {
+                    if seen_albums.insert(album_name.clone()) {
+                        links_by_primary
+                            .entry(primary_idx)
+                            .or_default()
+                            .push(AlbumLink {
+                                album_name,
+                                logical_path: media_entries[idx].logical_path.clone(),
+                            });
                     }
+                    skip_indices.insert(idx);
+                    continue;
                 }
                 if decisions.duplicate_rule == "keep_first" {
                     skip_indices.insert(idx);
@@ -313,22 +369,23 @@ pub fn run_export_with_sink(
 
             let mut album_links = links_by_primary.get(&idx).cloned().unwrap_or_default();
 
-            if use_hardlinks && decisions.output_mode != "preserve" {
-                if let Some(self_album) = album_folder_name(&entry.logical_path) {
-                    if !album_links.iter().any(|l| l.album_name == self_album) {
-                        album_links.push(AlbumLink {
-                            album_name: self_album,
-                            logical_path: entry.logical_path.clone(),
-                        });
-                    }
-                }
+            if use_hardlinks
+                && decisions.output_mode != "preserve"
+                && let Some(self_album) = album_folder_name(&entry.logical_path)
+                && !album_links.iter().any(|l| l.album_name == self_album)
+            {
+                album_links.push(AlbumLink {
+                    album_name: self_album,
+                    logical_path: entry.logical_path.clone(),
+                });
             }
 
             let read_json = |jl: &PathBuf, cache: &mut ZipCache| -> Option<String> {
-                preloaded_jsons
-                    .get(jl)
-                    .cloned()
-                    .or_else(|| json_lookup.get(jl).and_then(|je| je.read_to_string(cache).ok()))
+                preloaded_jsons.get(jl).cloned().or_else(|| {
+                    json_lookup
+                        .get(jl)
+                        .and_then(|je| je.read_to_string(cache).ok())
+                })
             };
 
             let detailed =
@@ -341,42 +398,38 @@ pub fn run_export_with_sink(
                         candidates
                             .first()
                             .and_then(|jl| read_json(jl, prep_cache))
-                            .and_then(|raw| {
-                                parse_sidecar_raw(&raw, &entry.logical_path, decisions)
-                            })
+                            .and_then(|raw| parse_sidecar_raw(&raw, &entry.logical_path, decisions))
                     } else {
                         None
                     }
                 }
-                DetailedMatch::Missing => match decisions.missing_date_rule.as_str() {
-                    "skip" => {
-                        skipped_count.fetch_add(1, Ordering::Relaxed);
-                        return None;
-                    }
-                    "parse_filename" => {
-                        dates::parse_date_from_filename(&entry.logical_path).map(|dt| {
-                            ParsedMetadata {
+                DetailedMatch::Missing => {
+                    match decisions.missing_date_rule.as_str() {
+                        "skip" => {
+                            skipped_count.fetch_add(1, Ordering::Relaxed);
+                            return None;
+                        }
+                        "parse_filename" => dates::parse_date_from_filename(&entry.logical_path)
+                            .map(|dt| ParsedMetadata {
                                 timestamp: Some(timezone::resolve_local_filename_timestamp(dt)),
                                 gps: None,
                                 description: None,
                                 favorited: false,
                                 people: Vec::new(),
-                            }
-                        })
-                    }
-                    "use_folder_year" => {
-                        dates::parse_year_from_folder(&entry.logical_path).map(|dt| {
-                            ParsedMetadata {
+                                fallback_only: true,
+                            }),
+                        "use_folder_year" => dates::parse_year_from_folder(&entry.logical_path)
+                            .map(|dt| ParsedMetadata {
                                 timestamp: Some(timezone::resolve_local_filename_timestamp(dt)),
                                 gps: None,
                                 description: None,
                                 favorited: false,
                                 people: Vec::new(),
-                            }
-                        })
+                                fallback_only: true,
+                            }),
+                        _ => None,
                     }
-                    _ => None,
-                },
+                }
             };
 
             Some(ExportJob {
@@ -418,10 +471,11 @@ pub fn run_export_with_sink(
         });
     }
 
-    let checkpoint_writer: Option<Arc<CheckpointWriter>> =
+    let checkpoint_writer = Arc::new(
         CheckpointWriter::open_with_seed(out_root, &config_hash, &seed_entries)
-            .ok()
-            .map(Arc::new);
+            .map_err(|e| format!("Cannot initialize export checkpoint: {}", e))?,
+    );
+    let ckpt_err_logged = Arc::new(AtomicBool::new(false));
 
     let total_bytes: u64 = jobs.iter().map(|j| j.entry.size).sum();
     let total_work: u64 = jobs
@@ -534,7 +588,8 @@ pub fn run_export_with_sink(
             let bytes_ref = Arc::clone(&bytes_processed);
             let work_ref = Arc::clone(&work_completed);
             let last_emit_ref = Arc::clone(&last_emit_ms);
-            let ckpt_ref = checkpoint_writer.clone();
+            let ckpt_ref = Arc::clone(&checkpoint_writer);
+            let ckpt_err_ref = Arc::clone(&ckpt_err_logged);
             let cancel_ref = cancel.clone();
             let out_ref = &out_root_buf;
             let dec_ref = &decisions_clone;
@@ -585,7 +640,6 @@ pub fn run_export_with_sink(
                     remaining -= 1;
 
                     let job = &jobs_ref[job_idx];
-                    let ts = job.metadata.as_ref().and_then(|m| m.timestamp.as_ref());
                     let entry_size = tar_entry.size();
 
                     let stream_res = archive::stream_tar_entry_with_header(
@@ -593,6 +647,7 @@ pub fn run_export_with_sink(
                         entry_size,
                         EXIF_HEADER_READ_BYTES,
                         |header| {
+                            let (_, effective_ts) = resolve_dest_timestamp(job, header);
                             let ext_override = if dec_ref.fix_wrong_extensions {
                                 archive::detect_wrong_extension(&job.entry.logical_path, header)
                             } else {
@@ -601,7 +656,7 @@ pub fn run_export_with_sink(
                             let desired = compute_desired_dest(
                                 &job.entry.logical_path,
                                 out_ref,
-                                ts,
+                                effective_ts.as_ref(),
                                 dec_ref,
                                 ext_override,
                             );
@@ -615,16 +670,20 @@ pub fn run_export_with_sink(
                         Ok((dest, header)) => {
                             exported_ref.fetch_add(1, Ordering::Relaxed);
 
-                            let needs_exif = job
-                                .metadata
-                                .as_ref()
-                                .map(|m| m.has_writable_fields(dec_ref))
-                                .unwrap_or(false);
-                            let smart_skip = job
-                                .metadata
-                                .as_ref()
-                                .map(|m| m.can_skip_exiftool(&dest, &header, dec_ref))
-                                .unwrap_or(false);
+                            let (preserve_exif, effective_ts) =
+                                resolve_dest_timestamp(job, &header);
+                            let needs_exif = !preserve_exif
+                                && job
+                                    .metadata
+                                    .as_ref()
+                                    .map(|m| m.has_writable_fields(dec_ref))
+                                    .unwrap_or(false);
+                            let smart_skip = !preserve_exif
+                                && job
+                                    .metadata
+                                    .as_ref()
+                                    .map(|m| m.can_skip_exiftool(&dest, &header, dec_ref))
+                                    .unwrap_or(false);
 
                             if needs_exif && !smart_skip {
                                 if !queue_ref.push(TgzPostTask {
@@ -636,7 +695,7 @@ pub fn run_export_with_sink(
                                 }
                             } else {
                                 if smart_skip {
-                                    if let Some(t) = ts {
+                                    if let Some(ref t) = effective_ts {
                                         paths::apply_os_file_times(&dest, t);
                                     }
                                     meta_ref.fetch_add(1, Ordering::Relaxed);
@@ -650,15 +709,16 @@ pub fn run_export_with_sink(
                                     &created_dirs_ref,
                                     &hardlinks_ref,
                                 );
-                                if let Some(cw) = ckpt_ref.as_deref() {
-                                    cw.record(
-                                        &job.checkpoint_key,
-                                        out_ref,
-                                        &dest,
-                                        smart_skip,
-                                        links_added,
-                                    );
-                                }
+                                record_checkpoint_entry(
+                                    &ckpt_ref,
+                                    &job.checkpoint_key,
+                                    out_ref,
+                                    &dest,
+                                    smart_skip,
+                                    links_added,
+                                    &ckpt_err_ref,
+                                    &errors_ref,
+                                );
                                 progress.record(job.entry.size, &job.file_name);
                             }
                         }
@@ -702,7 +762,8 @@ pub fn run_export_with_sink(
             let errors_ref = Arc::clone(&errors);
             let reserved_ref = Arc::clone(&reserved_dests);
             let created_dirs_ref = Arc::clone(&created_dirs);
-            let ckpt_ref = checkpoint_writer.clone();
+            let ckpt_ref = Arc::clone(&checkpoint_writer);
+            let ckpt_err_ref = Arc::clone(&ckpt_err_logged);
             let cancel_ref = cancel.clone();
             let out_ref = &out_root_buf;
             let dec_ref = &decisions_clone;
@@ -756,15 +817,16 @@ pub fn run_export_with_sink(
                             &created_dirs_ref,
                             &hardlinks_ref,
                         );
-                        if let Some(cw) = ckpt_ref.as_deref() {
-                            cw.record(
-                                &job.checkpoint_key,
-                                out_ref,
-                                &task.dest,
-                                wrote,
-                                links_added,
-                            );
-                        }
+                        record_checkpoint_entry(
+                            &ckpt_ref,
+                            &job.checkpoint_key,
+                            out_ref,
+                            &task.dest,
+                            wrote,
+                            links_added,
+                            &ckpt_err_ref,
+                            &errors_ref,
+                        );
                         progress.record(job.entry.size, &job.file_name);
                         continue;
                     }
@@ -772,13 +834,16 @@ pub fn run_export_with_sink(
                     let dz_pos = next_dz_ref.fetch_add(1, Ordering::Relaxed);
                     if dz_pos < dz_ref.len() {
                         let job = &jobs_ref[dz_ref[dz_pos]];
-                        let ts = job.metadata.as_ref().and_then(|m| m.timestamp.as_ref());
 
                         match &job.entry.source {
                             EntrySource::Disk(src_path) => {
-                                match job.entry.read_prefix(EXIF_HEADER_READ_BYTES, &mut zip_cache)
+                                match job
+                                    .entry
+                                    .read_prefix(EXIF_HEADER_READ_BYTES, &mut zip_cache)
                                 {
                                     Ok(header) if !header.is_empty() => {
+                                        let (preserve_exif, effective_ts) =
+                                            resolve_dest_timestamp(job, &header);
                                         let ext_override = if dec_ref.fix_wrong_extensions {
                                             archive::detect_wrong_extension(
                                                 &job.entry.logical_path,
@@ -790,7 +855,7 @@ pub fn run_export_with_sink(
                                         let desired = compute_desired_dest(
                                             &job.entry.logical_path,
                                             out_ref,
-                                            ts,
+                                            effective_ts.as_ref(),
                                             dec_ref,
                                             ext_override,
                                         );
@@ -803,37 +868,38 @@ pub fn run_export_with_sink(
                                                 reason: format!("Could not create folder: {}", e),
                                             });
                                         } else {
-                                            let needs_exif = job
-                                                .metadata
-                                                .as_ref()
-                                                .map(|m| m.has_writable_fields(dec_ref))
-                                                .unwrap_or(false);
-                                            let smart_skip = job
-                                                .metadata
-                                                .as_ref()
-                                                .map(|m| {
-                                                    m.can_skip_exiftool(&dest, &header, dec_ref)
-                                                })
-                                                .unwrap_or(false);
+                                            let needs_exif = !preserve_exif
+                                                && job
+                                                    .metadata
+                                                    .as_ref()
+                                                    .map(|m| m.has_writable_fields(dec_ref))
+                                                    .unwrap_or(false);
+                                            let smart_skip = !preserve_exif
+                                                && job
+                                                    .metadata
+                                                    .as_ref()
+                                                    .map(|m| {
+                                                        m.can_skip_exiftool(&dest, &header, dec_ref)
+                                                    })
+                                                    .unwrap_or(false);
 
                                             let mut copied_via_exiftool = false;
-                                            if needs_exif && !smart_skip && ext_override.is_none() {
-                                                if let (Some(meta), Some(worker)) =
+                                            if needs_exif
+                                                && !smart_skip
+                                                && ext_override.is_none()
+                                                && let (Some(meta), Some(worker)) =
                                                     (&job.metadata, exif_worker.as_mut())
-                                                {
-                                                    if worker.write_metadata_to_output(
-                                                        src_path, &dest, meta, dec_ref,
-                                                    ) {
-                                                        #[cfg(target_os = "macos")]
-                                                        if let Some(t) = ts {
-                                                            paths::apply_os_file_times(&dest, t);
-                                                        }
-                                                        copied_via_exiftool = true;
-                                                        exported_ref
-                                                            .fetch_add(1, Ordering::Relaxed);
-                                                        meta_ref.fetch_add(1, Ordering::Relaxed);
-                                                    }
+                                                && worker.write_metadata_to_output(
+                                                    src_path, &dest, meta, dec_ref,
+                                                )
+                                            {
+                                                #[cfg(target_os = "macos")]
+                                                if let Some(ref t) = effective_ts {
+                                                    paths::apply_os_file_times(&dest, t);
                                                 }
+                                                copied_via_exiftool = true;
+                                                exported_ref.fetch_add(1, Ordering::Relaxed);
+                                                meta_ref.fetch_add(1, Ordering::Relaxed);
                                             }
 
                                             if copied_via_exiftool {
@@ -846,15 +912,16 @@ pub fn run_export_with_sink(
                                                     &created_dirs_ref,
                                                     &hardlinks_ref,
                                                 );
-                                                if let Some(cw) = ckpt_ref.as_deref() {
-                                                    cw.record(
-                                                        &job.checkpoint_key,
-                                                        out_ref,
-                                                        &dest,
-                                                        true,
-                                                        links_added,
-                                                    );
-                                                }
+                                                record_checkpoint_entry(
+                                                    &ckpt_ref,
+                                                    &job.checkpoint_key,
+                                                    out_ref,
+                                                    &dest,
+                                                    true,
+                                                    links_added,
+                                                    &ckpt_err_ref,
+                                                    &errors_ref,
+                                                );
                                             } else if let Err(e) = fs::copy(src_path, &dest) {
                                                 errors_ref.lock().unwrap().push(ProcessErrorItem {
                                                     file: job.file_name.clone(),
@@ -865,33 +932,34 @@ pub fn run_export_with_sink(
                                                 let mut wrote_meta = false;
 
                                                 if smart_skip {
-                                                    if let Some(t) = ts {
+                                                    if let Some(ref t) = effective_ts {
                                                         paths::apply_os_file_times(&dest, t);
                                                     }
                                                     meta_ref.fetch_add(1, Ordering::Relaxed);
                                                     wrote_meta = true;
                                                 } else if needs_exif && ext_override.is_some() {
-                                                    let wrote = match (
-                                                        &job.metadata,
-                                                        exif_worker.as_mut(),
-                                                    ) {
-                                                        (Some(meta), Some(worker)) => worker
-                                                            .write_metadata_in_place(
-                                                                &dest, meta, dec_ref,
-                                                            ),
-                                                        _ => false,
-                                                    };
+                                                    let wrote =
+                                                        match (&job.metadata, exif_worker.as_mut())
+                                                        {
+                                                            (Some(meta), Some(worker)) => worker
+                                                                .write_metadata_in_place(
+                                                                    &dest, meta, dec_ref,
+                                                                ),
+                                                            _ => false,
+                                                        };
                                                     if wrote {
                                                         #[cfg(target_os = "macos")]
-                                                        if let Some(t) = ts {
+                                                        if let Some(ref t) = effective_ts {
                                                             paths::apply_os_file_times(&dest, t);
                                                         }
                                                         meta_ref.fetch_add(1, Ordering::Relaxed);
                                                         wrote_meta = true;
-                                                    } else if let Some(t) = ts {
+                                                    } else if let Some(ref t) = effective_ts {
                                                         paths::apply_os_file_times(&dest, t);
                                                     }
-                                                } else if let Some(t) = ts {
+                                                } else if !preserve_exif
+                                                    && let Some(ref t) = effective_ts
+                                                {
                                                     paths::apply_os_file_times(&dest, t);
                                                 }
 
@@ -904,15 +972,16 @@ pub fn run_export_with_sink(
                                                     &created_dirs_ref,
                                                     &hardlinks_ref,
                                                 );
-                                                if let Some(cw) = ckpt_ref.as_deref() {
-                                                    cw.record(
-                                                        &job.checkpoint_key,
-                                                        out_ref,
-                                                        &dest,
-                                                        wrote_meta,
-                                                        links_added,
-                                                    );
-                                                }
+                                                record_checkpoint_entry(
+                                                    &ckpt_ref,
+                                                    &job.checkpoint_key,
+                                                    out_ref,
+                                                    &dest,
+                                                    wrote_meta,
+                                                    links_added,
+                                                    &ckpt_err_ref,
+                                                    &errors_ref,
+                                                );
                                             }
                                         }
                                     }
@@ -933,6 +1002,7 @@ pub fn run_export_with_sink(
                                     EXIF_HEADER_READ_BYTES,
                                     &mut zip_cache,
                                     |header| {
+                                        let (_, effective_ts) = resolve_dest_timestamp(job, header);
                                         let ext_override = if dec_ref.fix_wrong_extensions {
                                             archive::detect_wrong_extension(
                                                 &job.entry.logical_path,
@@ -944,7 +1014,7 @@ pub fn run_export_with_sink(
                                         let desired = compute_desired_dest(
                                             &job.entry.logical_path,
                                             out_ref,
-                                            ts,
+                                            effective_ts.as_ref(),
                                             dec_ref,
                                             ext_override,
                                         );
@@ -959,19 +1029,25 @@ pub fn run_export_with_sink(
                                         exported_ref.fetch_add(1, Ordering::Relaxed);
                                         let mut wrote_meta = false;
 
-                                        let needs_exif = job
-                                            .metadata
-                                            .as_ref()
-                                            .map(|m| m.has_writable_fields(dec_ref))
-                                            .unwrap_or(false);
-                                        let smart_skip = job
-                                            .metadata
-                                            .as_ref()
-                                            .map(|m| m.can_skip_exiftool(&dest, &header, dec_ref))
-                                            .unwrap_or(false);
+                                        let (preserve_exif, effective_ts) =
+                                            resolve_dest_timestamp(job, &header);
+                                        let needs_exif = !preserve_exif
+                                            && job
+                                                .metadata
+                                                .as_ref()
+                                                .map(|m| m.has_writable_fields(dec_ref))
+                                                .unwrap_or(false);
+                                        let smart_skip = !preserve_exif
+                                            && job
+                                                .metadata
+                                                .as_ref()
+                                                .map(|m| {
+                                                    m.can_skip_exiftool(&dest, &header, dec_ref)
+                                                })
+                                                .unwrap_or(false);
 
                                         if smart_skip {
-                                            if let Some(t) = ts {
+                                            if let Some(ref t) = effective_ts {
                                                 paths::apply_os_file_times(&dest, t);
                                             }
                                             meta_ref.fetch_add(1, Ordering::Relaxed);
@@ -985,12 +1061,12 @@ pub fn run_export_with_sink(
                                             };
                                             if wrote {
                                                 #[cfg(target_os = "macos")]
-                                                if let Some(t) = ts {
+                                                if let Some(ref t) = effective_ts {
                                                     paths::apply_os_file_times(&dest, t);
                                                 }
                                                 meta_ref.fetch_add(1, Ordering::Relaxed);
                                                 wrote_meta = true;
-                                            } else if let Some(t) = ts {
+                                            } else if let Some(ref t) = effective_ts {
                                                 paths::apply_os_file_times(&dest, t);
                                             }
                                         }
@@ -1004,15 +1080,16 @@ pub fn run_export_with_sink(
                                             &created_dirs_ref,
                                             &hardlinks_ref,
                                         );
-                                        if let Some(cw) = ckpt_ref.as_deref() {
-                                            cw.record(
-                                                &job.checkpoint_key,
-                                                out_ref,
-                                                &dest,
-                                                wrote_meta,
-                                                links_added,
-                                            );
-                                        }
+                                        record_checkpoint_entry(
+                                            &ckpt_ref,
+                                            &job.checkpoint_key,
+                                            out_ref,
+                                            &dest,
+                                            wrote_meta,
+                                            links_added,
+                                            &ckpt_err_ref,
+                                            &errors_ref,
+                                        );
                                     }
                                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                                         if dec_ref.skip_corrupted {
@@ -1067,15 +1144,16 @@ pub fn run_export_with_sink(
                             &created_dirs_ref,
                             &hardlinks_ref,
                         );
-                        if let Some(cw) = ckpt_ref.as_deref() {
-                            cw.record(
-                                &job.checkpoint_key,
-                                out_ref,
-                                &task.dest,
-                                wrote,
-                                links_added,
-                            );
-                        }
+                        record_checkpoint_entry(
+                            &ckpt_ref,
+                            &job.checkpoint_key,
+                            out_ref,
+                            &task.dest,
+                            wrote,
+                            links_added,
+                            &ckpt_err_ref,
+                            &errors_ref,
+                        );
                         progress.record(job.entry.size, &job.file_name);
                     } else {
                         break;
@@ -1090,8 +1168,13 @@ pub fn run_export_with_sink(
     });
 
     // Flush & sync checkpoint durability before releasing handle (required on Windows before deletion)
-    if let Some(cw) = checkpoint_writer.as_deref() {
-        cw.flush_and_sync();
+    if let Err(e) = checkpoint_writer.flush_and_sync()
+        && !ckpt_err_logged.swap(true, Ordering::SeqCst)
+    {
+        errors.lock().unwrap().push(ProcessErrorItem {
+            file: checkpoint::CHECKPOINT_FILENAME.into(),
+            reason: format!("Checkpoint sync failed (resume may be incomplete): {}", e),
+        });
     }
     drop(checkpoint_writer);
 

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { invoke } from "@tauri-apps/api/core";
+import { checkForUpdate, openUrl } from "../api";
 import {
   Sun,
   Moon,
@@ -48,14 +48,14 @@ export function SettingsScreen() {
   }, []);
 
   function handleOpenUrl(url: string) {
-    invoke("open_url", { url }).catch(() => {});
+    openUrl(url).catch(() => {});
   }
 
   async function handleManualCheck() {
     setChecking(true);
     setStatusMsg(null);
     try {
-      const info = await invoke<UpdateInfo>("check_for_update");
+      const info = await checkForUpdate();
       if (info.hasUpdate) {
         setAvailableUpdate(info);
         setStatusMsg(`Version v${info.latestVersion} is available.`);

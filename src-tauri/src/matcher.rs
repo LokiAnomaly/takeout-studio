@@ -40,6 +40,7 @@ const LIVE_VIDEO_EXTS: &[&str] = &["mp4", "mov", "m4v"];
 const LIVE_PHOTO_SIBLING_EXTS: &[&str] = &["heic", "heif", "jpg", "jpeg", "png", "dng"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum MatchStatus {
     Matched(PathBuf),
     Ambiguous,
@@ -105,6 +106,7 @@ fn strip_edited_suffix(stem: &str) -> Option<String> {
 }
 
 /// Backward-compatible wrapper returning `MatchStatus`.
+#[allow(dead_code)]
 pub fn match_sidecar(
     media: &Path,
     json_paths: &HashSet<PathBuf>,
@@ -177,10 +179,10 @@ fn match_inner(
                 .and_then(|n| n.to_str())
                 .unwrap_or_default()
                 .to_lowercase();
-            if let Some(rest) = jn.strip_prefix(&name_prefix) {
-                if let Some(middle) = rest.strip_suffix(".json") {
-                    return is_supplemental_truncation(middle);
-                }
+            if let Some(rest) = jn.strip_prefix(&name_prefix)
+                && let Some(middle) = rest.strip_suffix(".json")
+            {
+                return is_supplemental_truncation(middle);
             }
             false
         })
@@ -224,42 +226,42 @@ fn match_inner(
     ) {
         // Pass 3: Duplicate `(N)` counter swap
         // e.g. `IMG_1234(1).jpg` -> `IMG_1234.jpg(1).json` or `IMG_1234.jpg.supplemental-met(1).json`
-        if stem.ends_with(')') {
-            if let Some(open_idx) = stem.rfind('(') {
-                let base_stem = &stem[..open_idx];
-                let counter = &stem[open_idx..]; // e.g. "(1)"
-                let swapped_base = format!("{}.{}", base_stem, ext).to_lowercase();
-                let swapped_trunc46 = if swapped_base.chars().count() >= 46 {
-                    Some(take_chars(&swapped_base, 46))
-                } else {
-                    None
-                };
-                let counter_suffix = format!("{}.json", counter.to_lowercase());
+        if stem.ends_with(')')
+            && let Some(open_idx) = stem.rfind('(')
+        {
+            let base_stem = &stem[..open_idx];
+            let counter = &stem[open_idx..]; // e.g. "(1)"
+            let swapped_base = format!("{}.{}", base_stem, ext).to_lowercase();
+            let swapped_trunc46 = if swapped_base.chars().count() >= 46 {
+                Some(take_chars(&swapped_base, 46))
+            } else {
+                None
+            };
+            let counter_suffix = format!("{}.json", counter.to_lowercase());
 
-                let mut counter_matches: Vec<PathBuf> = dir_jsons
-                    .iter()
-                    .filter(|jp| {
-                        let jn = jp
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or_default()
-                            .to_lowercase();
-                        let starts_match = jn.starts_with(&swapped_base)
-                            || swapped_trunc46
-                                .as_deref()
-                                .map(|t| jn.starts_with(t))
-                                .unwrap_or(false);
-                        starts_match && jn.ends_with(&counter_suffix)
-                    })
-                    .cloned()
-                    .collect();
+            let mut counter_matches: Vec<PathBuf> = dir_jsons
+                .iter()
+                .filter(|jp| {
+                    let jn = jp
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    let starts_match = jn.starts_with(&swapped_base)
+                        || swapped_trunc46
+                            .as_deref()
+                            .map(|t| jn.starts_with(t))
+                            .unwrap_or(false);
+                    starts_match && jn.ends_with(&counter_suffix)
+                })
+                .cloned()
+                .collect();
 
-                if counter_matches.len() == 1 {
-                    return DetailedMatch::Matched(counter_matches.remove(0));
-                } else if counter_matches.len() > 1 {
-                    counter_matches.sort_by_key(|p| p.as_os_str().len());
-                    return DetailedMatch::Ambiguous(counter_matches);
-                }
+            if counter_matches.len() == 1 {
+                return DetailedMatch::Matched(counter_matches.remove(0));
+            } else if counter_matches.len() > 1 {
+                counter_matches.sort_by_key(|p| p.as_os_str().len());
+                return DetailedMatch::Ambiguous(counter_matches);
             }
         }
 

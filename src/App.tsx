@@ -1,14 +1,11 @@
 import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { checkForUpdate, onProcessProgress } from "./api";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Upload } from "lucide-react";
 import {
   useWorkspaceStore,
   areSourcesStale,
-  type ProcessProgress,
-  type UpdateInfo,
 } from "./store/useWorkspaceStore";
 import { Titlebar } from "./components/shell/Titlebar";
 import { Sidebar } from "./components/shell/Sidebar";
@@ -80,9 +77,7 @@ export default function App() {
 
   // Single app-level export progress listener
   useEffect(() => {
-    const unlistenPromise = listen<ProcessProgress>("process-progress", (e) => {
-      setProgress(e.payload);
-    });
+    const unlistenPromise = onProcessProgress(setProgress);
     return () => {
       unlistenPromise.then((fn) => fn());
     };
@@ -91,7 +86,7 @@ export default function App() {
   // Startup update check
   useEffect(() => {
     if (!autoCheckUpdates) return;
-    invoke<UpdateInfo>("check_for_update")
+    checkForUpdate()
       .then((info) => {
         if (info.hasUpdate) {
           setUpdateInfo(info);
