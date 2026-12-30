@@ -30,7 +30,7 @@ Open the repository's **Actions** tab, pick a successful **Native (Slint) build*
 
 ## Using it
 
-1. **Import:** choose one extracted Takeout folder, or one or more `.zip` / `.tgz` / `.tar.gz` archives. The scan starts immediately. A new choice replaces the previous one.
+1. **Import:** add or drop any mix of extracted Takeout folders and `.zip` / `.tgz` / `.tar.gz` archives. Each change starts a new scan.
 2. **Review:** set the timezone conversion and the rules below.
 3. **Export:** choose a destination, folder structure and album handling, then **Start export**.
 4. **Report:** see the counts and any errors, and open the output folder.
@@ -50,6 +50,12 @@ Open the repository's **Actions** tab, pick a successful **Native (Slint) build*
 
 With **Preserve Takeout folders**, *Merge into timeline* gives the same layout as *Keep separate*.
 
+### Shortcuts
+
+`Ctrl+O` adds archives, `Ctrl+Shift+O` adds folders, `Ctrl+1` to `Ctrl+4` switch pages, `Ctrl+,` opens About and `Ctrl+Enter` runs the page's main action.
+
+Settings and the destination are saved in `%APPDATA%\TakeoutStudioNative\settings.json`.
+
 ### Resuming
 
 If the destination holds a checkpoint from an export with the same settings, **Resume the previous export** appears. If the settings differ, the app says so and does not offer to resume.
@@ -60,9 +66,7 @@ The port does not currently have:
 
 - macOS or Linux builds
 - the update checker
-- drag and drop, keyboard shortcuts or themes
-- mixing folders and archives, or adding several folders, in one run
-- remembering your settings between launches
+- themes
 
 ## Building from source
 

@@ -6,7 +6,7 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 # Skia rasterises text with DirectWrite on Windows, which is sharper than the default renderer.
-slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-default", "renderer-skia-opengl", "accessibility", "compat-1-2", "raw-window-handle-06"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-default", "renderer-skia-opengl", "accessibility", "compat-1-2", "raw-window-handle-06", "unstable-winit-030"] }
 tauri = { path = "tauri-stub" }
 sysinfo = "0.40.5"
 include_dir = "0.7"
