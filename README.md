@@ -4,11 +4,11 @@
   <p><strong>A local-first desktop utility for Windows, macOS, and Linux that restores, audits, deduplicates, and exports Google Photos Takeout archives—straight from multiple folders, <code>.zip</code>, or <code>.tgz</code> / <code>.tar.gz</code> archives.</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/version-0.9.0-111111?style=flat-square" alt="Version 0.9.0" />
+    <img src="https://img.shields.io/badge/version-1.0.0-111111?style=flat-square" alt="Version 1.0.0" />
     <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-111111?style=flat-square" alt="Windows | macOS | Linux" />
     <img src="https://img.shields.io/badge/built%20with-Tauri%20v2%20%2B%20Rust-111111?style=flat-square" alt="Tauri v2 + Rust" />
     <img src="https://img.shields.io/badge/processing-100%25%20Offline-111111?style=flat-square" alt="100% Offline" />
-    <img src="https://img.shields.io/badge/License-MIT-111111?style=flat-square" alt="MIT License" />
+    <img src="https://img.shields.io/badge/License-GPLv3-111111?style=flat-square" alt="GPL-3.0 License" />
     <a href="https://github.com/nuweshhh/takeout-studio/actions/workflows/ci.yml">
       <img src="https://img.shields.io/github/actions/workflow/status/nuweshhh/takeout-studio/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" />
     </a>
@@ -18,8 +18,6 @@
     <a href="https://github.com/nuweshhh/takeout-studio/releases/latest"><strong>Download Latest Release (Windows · macOS · Linux)</strong></a>
   </p>
 </div>
-
-> **Native Windows version:** there is also a [Slint port of Takeout Studio](native/README.md), with screenshots and build instructions.
 
 > **Local-first & read-only by design:** Your original Takeout folders, `.zip`, and `.tgz` archives are never modified, renamed, or deleted. Scanning, deduplication, offline GPS timezone lookup, and EXIF restoration run 100% locally on your machine—zero photo, video, coordinate, or metadata uploads ever happen.
 
@@ -37,6 +35,7 @@ Takeout Studio indexes one or more extracted Google Photos Takeout folders, `tak
 - [Why Takeout Studio?](#why-takeout-studio)
 - [Privacy, Security & Data Safety](#privacy-security--data-safety)
 - [Features](#features)
+- [Tested at Scale (200,000-File Stress Test)](#tested-at-scale-200000-file-stress-test)
 - [Workflow at a Glance](#workflow-at-a-glance)
 - [Installation](#installation)
 - [Getting Started](#getting-started)
@@ -57,7 +56,7 @@ Most Google Takeout fixers are either terminal scripts that mutate files in plac
 
 | Takeout Challenge | What Happens by Default | How Takeout Studio Handles It |
 | :--- | :--- | :--- |
-| **Multi-folder, `.zip` & `.tgz` exports** | Photos in one part or folder (`Takeout 1`, `takeout-001.zip`, `takeout-001.tgz`) often have their `.json` sidecar in another, forcing manual merging and extra disk space. | Normalizes logical paths across multiple folders, `.zip`, and `.tgz` / `.tar.gz` archives (`archive.rs`) using a shared classifier and $O(1)$ `SidecarIndex` (`processor/plan.rs`) for cross-source matching and single-pass streaming export. |
+| **Multi-folder, `.zip` & `.tgz` exports** | Photos in one part or folder (`Takeout 1`, `takeout-001.zip`, `takeout-001.tgz`) often have their `.json` sidecar in another, forcing manual merging and extra disk space. | Normalizes logical paths across multiple folders, `.zip`, and `.tgz` / `.tar.gz` archives (`archive.rs`) using a shared classifier, per-source ZIP batching, and an $O(1)$ `SidecarIndex` (`processor/plan.rs`) for cross-source matching and single-pass streaming export. |
 | **UTC vs. local timezone shift** | Google Takeout stores UTC Unix timestamps, while EXIF viewers treat `DateTimeOriginal` as local camera time—shifting capture times by hours. | Runs an embedded offline GPS-to-IANA lookup (`tzf-rs` + `chrono-tz`) with historical DST, writing local time + EXIF 2.31 `OffsetTimeOriginal` for photos and `Keys:CreationDate` for QuickTime videos. |
 | **Interrupted 200 GB–500 GB runs & retries** | A power cut, crash, or failed metadata write forces a full restart or creates `_1` duplicate files when retrying. | Writes all Disk, ZIP, TGZ, and ExifTool outputs atomically via short `.ts-part-*` staging files and tracks two-stage checkpoint state (`metadata_done`, `album_links_done`) in `.takeout-studio-checkpoint.jsonl` (`checkpoint.rs`) so retries reuse intact files in place with zero `_1` duplicates. |
 | **Skip rules & album-preserving dedup** | Naive global deduplication can drop a timeline photo when an album copy is skipped, or silently discard album copies under `Keep albums separate`. | Evaluates all skip rules (`Skip albums`, `Skip undated`, `Skip trash`, `Skip corrupted`) *before* deduplication, prefers sidecar-matched survivors, scopes deduplication within each folder under `Keep albums separate` / `Preserve folders`, and supports **zero-space album hardlinks**. |
@@ -110,7 +109,7 @@ If you discover a security bug, path-validation issue, or data-loss edge case, p
   - Combine multiple extracted folders (`Takeout`, `Takeout 2`, `Takeout 3`), `.zip` parts, and `.tgz` / `.tar.gz` archives in a single scan—no manual merging or temp-folder extraction.
   - Canonical path normalization (`Takeout/Google Photos/...`) and an $O(1)$ source-aware `SidecarIndex` (`processor/plan.rs`) pair media and JSON sidecars seamlessly across mixed source types.
   - Automatically filters macOS metadata artifacts (`.DS_Store`, `._*`, `__MACOSX/`), guards against traversal/control-chars/Windows reserved names with surfaced warnings, and caps JSON sidecars at 2 MB across all source types.
-  - Per-thread 256 KB buffered `ZipArchive` caching (`ZipCache`) via direct `by_index` lookup prevents double decompression and file-handle leaks.
+  - **Per-Source ZIP Batching & 256 KB Buffered `ZipCache`:** Groups scanning, deduplication, and export preparation by `source_id` so each `.zip` central directory is opened once per source rather than once per Rayon worker thread, paired with 8 MB Rayon worker stacks for 100k+ file stability.
   - Single-pass sequential `.tgz` / `.tar.gz` streaming with stream-completeness verification, inline magic-byte auditing, JSON preloading, and a bounded `Condvar` queue handing extracted media straight to the ExifTool worker pool.
 - **Atomic Exports & Two-Stage Crash-Resume Checkpoints (`checkpoint.rs`, `processor/execute.rs`)**
   - Writes every file via a short `.ts-part-*` staging path (safe even for 250-byte filenames) and atomically renames on completion; automatically cleans leftovers and stale `*_exiftool_tmp` files on error, cancel, or resume.
@@ -137,10 +136,26 @@ If you discover a security bug, path-validation issue, or data-loss edge case, p
 - **Output Organization, Album Hardlinks & Live Telemetry (`processor/output.rs`, `ProcessExportScreen.tsx`, `ReportsScreen.tsx`)**
   - **Folder Layouts:** Preserve Takeout folders, organize chronologically by `YYYY/MM` (+ `Unknown Date/`), or Flat export with case-aware collision-safe `_1`, `_2` renaming.
   - **Album Handling:** *Keep albums separate* (with folder-scoped dedup), ***Link albums (0 extra space)*** (hardlinks in `Albums/<Name>/` with automatic copy fallback on FAT32/exFAT), *Merge into timeline*, or *Skip album folders* (evaluated before dedup).
-  - **Work-Weighted Telemetry & Reporting:** Smooth ETA telemetry, warnings banner for scan/sidecar/archive notices, wrapped **Failed files** diagnostics table, **Copy report** / **Copy all**, and native **Save As** dialog (`save_json_report`) for `takeout-studio-report.json`.
+  - **Live Stage Progress & Glanceable Telemetry:** Determinate live progress bars across **Analysis** (`scan-progress`), **Deduplicating**, **Preparing export**, and **Extracting & writing metadata** (`process-progress`), paired with separated 2×2 metric cards (`Files`, `Data transferred`, `Speed`, `Time left`), smart `MB/s` vs. `files/s` throughput formatting, a sticky 2-column Export summary & pre-flight panel, wrapped **Failed files** diagnostics table, **Copy report** / **Copy all**, and native **Save As** dialog (`save_json_report`) for `takeout-studio-report.json`.
 - **Cross-Platform Desktop Experience & Signed Updates (`src/api/`, `updater.rs`, `Titlebar.tsx`)**
   - Native builds for **Windows x64** (frameless titlebar + bundled `exiftool.exe`), **macOS Apple Silicon & Intel** (native Overlay titlebar + bundled pinned ExifTool `v13.25` via `/usr/bin/perl`), and **Linux x64** (`.deb` declares `libimage-exiftool-perl` automatically).
   - 4-step guided workflow (**Sources → Review → Export → Done**) with flat surfaces, high-contrast themes (**Monochrome**, **Warm Stone**, **Soft Clay**, **Ash Sage**) in Light/Dark mode, drag-and-drop overlay, keyboard shortcuts (`Ctrl/⌘+O`, `Ctrl/⌘+Shift+O`, `Ctrl/⌘+Enter`, `Ctrl/⌘+1..4`, `Ctrl/⌘+,`, `Delete`), right-click context menus, completion toasts, and Ed25519 + SHA-256 verified updates.
+
+---
+
+## Tested at Scale (200,000-File Stress Test)
+
+Before releasing `v1.0.0`, Takeout Studio was stress-tested against a synthetic **200,000-file Multi-ZIP Google Takeout archive** generated with `scripts/gen_stress_takeout.py` (~100,000 valid media files + ~100,000 JSON sidecars split across 10 `.zip` parts, including cross-ZIP sidecar splits, exact album duplicates, 46-char truncated JSONs, UTF-8 BOMs, wrong-extension PNGs saved as `.jpg`, 0-byte corrupted files, `Trash/` entries, and suspicious `1970` timestamps):
+
+| Stage | Observed Result (Windows 11, NVMe SSD) |
+| :--- | :--- |
+| **Auditing media & matching sidecars** | **~11 seconds** |
+| **Checking duplicates (`BLAKE3`)** | **~1 second** |
+| **Preparing export (deduplicating + JSON parsing + offline GPS timezones)** | **~13 seconds** |
+| **Extracting & writing metadata (ExifTool + album hardlinks + checkpoints)** | **~8 minutes** (~205–230 files/s) |
+| **Final export outcome** | **99,201** metadata written · **2,799** skipped · **2,000** album hardlinks (`0` extra space) · **0 errors** |
+
+> *Note: This benchmark uses minimal valid JPEGs/PNGs to isolate and stress per-file indexing, cross-ZIP matching, memory/stack safety, `BLAKE3` deduplication, album hardlinking, checkpointing, and long-running ExifTool worker stability. Real multi-hundred-GB libraries additionally scale with sequential disk I/O throughput.*
 
 ---
 
@@ -150,7 +165,7 @@ Takeout Studio enforces a strict separation between **read-only analysis** and *
 
 ```mermaid
 flowchart LR
-    A["1. Sources<br/>Add folder(s), .zip,<br/>or .tgz / .tar.gz"] --> B["Analyze<br/>Shared classifier, O(1) index,<br/>magic-byte & BLAKE3 audit"]
+    A["1. Sources<br/>Add folder(s), .zip,<br/>or .tgz / .tar.gz"] --> B["Analyze<br/>Per-source ZIP batching, O(1) index,<br/>live progress & BLAKE3 audit"]
     B --> C["2. Review<br/>Categorized rules, timezone mode<br/>& searchable file inspector"]
     C --> D["3. Export<br/>Atomic staging, ExifTool pool,<br/>two-stage checkpoints & hardlinks"]
     D --> E["4. Done<br/>Counts, warnings, wrapped error table,<br/>native JSON log & open folder"]
@@ -164,7 +179,7 @@ flowchart LR
 | 3a. Export Setup & Pre-flight | 3b. Live Export Telemetry |
 | :---: | :---: |
 | ![Export Setup](docs/screenshots/export-setup.png) | ![Export Progress](docs/screenshots/export-progress.png) |
-| *Disk-space, ExifTool & overlap pre-flight checks, folder layout, and album handling* | *Work-weighted progress, real-time MB/s throughput, ETA, and safe Cancel* |
+| *2-column setup with sticky summary, disk-space/ExifTool/overlap checks, folder layout & albums* | *Live stage progress, separated 2×2 metric cards, smart throughput units, ETA & safe Cancel* |
 
 | 3c. Crash-Resume Checkpoint | 4. Done & Error Diagnostics |
 | :---: | :---: |
@@ -178,14 +193,14 @@ flowchart LR
 Download the latest installer for your platform from [GitHub Releases](https://github.com/nuweshhh/takeout-studio/releases/latest) (each release includes `SHA256SUMS.txt` and its Ed25519 signature `SHA256SUMS.txt.sig`):
 
 ### Windows (Windows 10 / 11 x64)
-- **NSIS Installer (Recommended):** `Takeout Studio_0.9.0_x64-setup.exe`
-- **MSI Package:** `Takeout Studio_0.9.0_x64_en-US.msi`
+- **NSIS Installer (Recommended):** `Takeout Studio_1.0.0_x64-setup.exe`
+- **MSI Package:** `Takeout Studio_1.0.0_x64_en-US.msi`
 - **ExifTool:** Bundled automatically inside the installer—no separate setup required.
 - *SmartScreen Note:* Because installers are not yet EV code-signed, Windows Defender SmartScreen may prompt on first run. Click **More info → Run anyway**.
 
 ### macOS (macOS 12+ — Apple Silicon & Intel)
-- **Apple Silicon (M1/M2/M3/M4+):** `Takeout Studio_0.9.0_aarch64.dmg`
-- **Intel:** `Takeout Studio_0.9.0_x64.dmg`
+- **Apple Silicon (M1/M2/M3/M4+):** `Takeout Studio_1.0.0_aarch64.dmg`
+- **Intel:** `Takeout Studio_1.0.0_x64.dmg`
 - **ExifTool:** Pinned pure-Perl ExifTool (`v13.25`) is bundled automatically inside `Takeout Studio.app` and runs via macOS's built-in `/usr/bin/perl`—no Homebrew setup required (with automatic fallback to `/opt/homebrew/bin/exiftool`, `/usr/local/bin/exiftool`, and `PATH`).
 - *Gatekeeper Note:* Because macOS builds are currently unsigned, open Terminal once after moving the app to Applications and run:
   ```bash
@@ -193,8 +208,8 @@ Download the latest installer for your platform from [GitHub Releases](https://g
   ```
 
 ### Linux (x64)
-- **Debian / Ubuntu (`.deb`):** `Takeout Studio_0.9.0_amd64.deb` — declares `libimage-exiftool-perl` automatically as a package dependency (`sudo apt install ./Takeout\ Studio_0.9.0_amd64.deb`).
-- **AppImage:** `Takeout Studio_0.9.0_amd64.AppImage` *(make executable with `chmod +x`)*. Ensure ExifTool is installed via your package manager (`sudo apt install libimage-exiftool-perl` on Debian/Ubuntu or `sudo dnf install perl-Image-ExifTool` on Fedora).
+- **Debian / Ubuntu (`.deb`):** `Takeout Studio_1.0.0_amd64.deb` — declares `libimage-exiftool-perl` automatically as a package dependency (`sudo apt install ./Takeout\ Studio_1.0.0_amd64.deb`).
+- **AppImage:** `Takeout Studio_1.0.0_amd64.AppImage` *(make executable with `chmod +x`)*. Ensure ExifTool is installed via your package manager (`sudo apt install libimage-exiftool-perl` on Debian/Ubuntu or `sudo dnf install perl-Image-ExifTool` on Fedora).
 
 ### Uninstallation
 - **Windows:** **Settings → Apps → Installed apps → Takeout Studio**.
@@ -208,9 +223,9 @@ Uninstalling never touches your source Takeout archives or exported photo librar
 ## Getting Started
 
 1. **Launch Takeout Studio** on **1. Sources** (or drag and drop folders/archives directly onto the window).
-2. Click **Add archives** (`Ctrl/⌘+O`) and/or **Add folder** (`Ctrl/⌘+Shift+O`), then click **Analyze sources** (`Ctrl/⌘+Enter`) to inspect totals and audit counts inline.
+2. Click **Add archives** (`Ctrl/⌘+O`) and/or **Add folder** (`Ctrl/⌘+Shift+O`), then click **Analyze sources** (`Ctrl/⌘+Enter`) to monitor live analysis progress and inspect totals and audit counts inline.
 3. Click **Review findings** to open **2. Review**, choose your **Timestamp timezone conversion** mode (`GPS → Local fallback`, `System local`, or `UTC`), inspect flagged file lists, configure rules, and click **Confirm and continue**.
-4. On **3. Export**, choose a separate destination folder, pick your **Folder structure** (`Preserve`, `YYYY/MM`, or `Flat`) and **Album handling** (including **Link albums (0 extra space)**), verify pre-flight checks (or choose **Resume export** if a matching checkpoint is detected), and start the export.
+4. On **3. Export**, choose a separate destination folder, pick your **Folder structure** (`Preserve`, `YYYY/MM`, or `Flat`) and **Album handling** (including **Link albums (0 extra space)**), verify the sticky **Export summary** & pre-flight checks (or choose **Resume export** if a matching checkpoint is detected), and start the export.
 5. On **4. Done**, review exported/resumed/hardlinked counts, inspect any warnings or failed files, retry failed files in place if needed, copy or save `takeout-studio-report.json` via the native Save dialog, open the destination folder, or click **Start new archive**.
 
 ---
@@ -223,7 +238,7 @@ Uninstalling never touches your source Takeout archives or exported photo librar
 | **Frontend** | React, TypeScript, Vite | Component UI, strict typing, thin `src/api/` IPC layer, and fast dev/production bundling |
 | **Styling & Icons** | Tailwind CSS v4, `lucide-react` | Flat theme tokens, subtle overlay glass, 4 themes, light/dark modes, and iconography |
 | **State Management** | Zustand (`useWorkspaceStore`) | Tracks navigation, scan summaries, review/timezone rules, output modes, reports, toasts, and updater state |
-| **Backend** | Rust (`src-tauri`) | Shared source classifier, modular plan/execute pipeline, atomic file I/O, hashing, timezone conversion, two-stage checkpointing, and worker pool orchestration |
+| **Backend** | Rust (`src-tauri`) | Shared source classifier, per-source ZIP batching, modular plan/execute pipeline, atomic file I/O, hashing, timezone conversion, two-stage checkpointing, and worker pool orchestration |
 | **Core Crates** | `ed25519-dalek`, `sha2`, `blake3`, `tzf-rs`, `chrono-tz`, `flate2`, `tar`, `zip`, `infer`, `jwalk`, `rayon`, `kamadak-exif`, `chrono`, `regex`, `sysinfo`, `reqwest`, `semver` | Ed25519 release signature & SHA-256 verification, `BLAKE3` deduplication, offline GPS-to-IANA lookup, `.tgz`/`.tar.gz` & `.zip` streaming, magic-byte detection, parallel I/O, EXIF header/offset checks, date parsing, disk-kind/space checks, and GitHub update checks |
 | **Metadata Engine** | [ExifTool](https://exiftool.org/) | Disk-aware parallel persistent `-stay_open` workers with 60s timeouts, stale temp cleanup, and automatic crash respawn |
 
@@ -246,16 +261,16 @@ flowchart TB
 
     subgraph IPC["Tauri v2 IPC Bridge (Strict CSP & Typed Enums)"]
         Cmds["Commands:<br/>scan_takeout · check_preflight · start_export · cancel_export<br/>save_json_report · check_for_update · install_update · open_folder · open_url"]
-        Events["Events:<br/>process-progress (current, total, bytesProcessed, totalBytes,<br/>percent, filesPerSec, mbPerSec, etaSeconds)"]
+        Events["Events:<br/>scan-progress (stage, current, total, percent, detail)<br/>process-progress (stage, current, total, bytesProcessed, totalBytes, percent, speed, eta)"]
     end
 
     subgraph Backend["Rust Core (src-tauri/src)"]
         Archive["archive.rs<br/>Multi-folder / ZIP / TGZ layer, atomic staging, path guards & infer"]
-        Scanner["scanner.rs<br/>Parallel health audit via shared classify_sources & O(1) SidecarIndex"]
+        Scanner["scanner.rs<br/>Per-source batched health audit, live scan-progress & O(1) SidecarIndex"]
         Matcher["matcher.rs<br/>5-pass UTF-8-safe fuzzy JSON matcher & Trash detection"]
         Dates["dates.rs<br/>kamadak-exif (+ OffsetTimeOriginal) · regex · BOM strip"]
         Timezone["timezone.rs<br/>Offline GPS → IANA + DST (tzf-rs + chrono-tz)"]
-        Dedup["dedup.rs<br/>3-stage BLAKE3 dedup & canonical album groups"]
+        Dedup["dedup.rs<br/>Per-source 3-stage BLAKE3 dedup with live progress & album groups"]
         Checkpoint["checkpoint.rs<br/>Atomic two-stage JSONL crash recovery, OutputDirLock & config hash"]
         Processor["processor/<br/>mod · plan · execute · cancel · paths · metadata · exiftool · output · queue · progress"]
         Updater["updater.rs<br/>Ed25519 (SHA256SUMS.txt.sig) + SHA-256 verified GitHub Releases updater"]
@@ -279,18 +294,19 @@ flowchart TB
     Processor --> Checkpoint
     Processor -->|stdin| Exif
     Exif -->|stdout| Processor
+    Scanner -->|emit| Events
     Processor -->|emit| Events
     Events --> UI
 ```
 
 ### Key Architectural Boundaries
 
-- **Frontend responsibilities:** Workflow navigation, multi-source picking and drag-and-drop, theme/mode switching, displaying categorized findings and filterable file lists, capturing review/timezone/album/resume rules, rendering work-weighted live telemetry, saving reports via the native Save dialog, and presenting the changelog modal via `src/api/`.
-- **Backend responsibilities:** Shared source classification (`classify_sources`) and $O(1)$ `SidecarIndex` (`processor/plan.rs`), modular export execution (`processor/execute.rs`), skip-before-dedup and folder-scoped deduplication, atomic `.ts-part-*` file and checkpoint writes, two-stage checkpoint state (`metadata_done`, `album_links_done`) with cross-process `OutputDirLock`, single-active-export session locking, strict `serde` enum validation (`models.rs`), restricted `open_folder` enforcement, offline GPS-to-IANA timezone resolution, Smart EXIF Skip, native Windows & macOS APFS file timestamps, disk-aware ExifTool pool orchestration with 60s timeouts, and Ed25519 + SHA-256 authenticated GitHub Release updates.
+- **Frontend responsibilities:** Workflow navigation, multi-source picking and drag-and-drop, theme/mode switching, live scan/dedup/prep/export progress rendering, displaying categorized findings and filterable file lists, capturing review/timezone/album/resume rules, saving reports via the native Save dialog, and presenting the changelog modal via `src/api/`.
+- **Backend responsibilities:** Shared source classification (`classify_sources`), per-source ZIP batching, and $O(1)$ `SidecarIndex` (`processor/plan.rs`), 8 MB Rayon worker stacks with panic logging (`lib.rs`), modular export execution (`processor/execute.rs`), skip-before-dedup and folder-scoped deduplication, atomic `.ts-part-*` file and checkpoint writes, two-stage checkpoint state (`metadata_done`, `album_links_done`) with cross-process `OutputDirLock`, single-active-export session locking, strict `serde` enum validation (`models.rs`), restricted `open_folder` enforcement, offline GPS-to-IANA timezone resolution, Smart EXIF Skip, native Windows & macOS APFS file timestamps, disk-aware ExifTool pool orchestration with 60s timeouts, and Ed25519 + SHA-256 authenticated GitHub Release updates.
 - **IPC contracts:**
-  - `scan_takeout({ path?, paths? })` → Returns `ScanSummary` (counts, sizes, `sourceMode`, flagged file lists, and `scanWarnings`).
+  - `scan_takeout({ path?, paths? })` → Streams live `scan-progress` events and returns `ScanSummary` (counts, sizes, `sourceMode`, flagged file lists, and `scanWarnings`).
   - `check_preflight({ sourcePaths?, outputPath, decisions? })` → Returns `PreflightInfo` (`availableBytes`, `exiftoolAvailable`, `overlapError`, and optional `checkpoint` status with `completedCount`, `partialCount`, and `configMatches`).
-  - `start_export({ sourcePath?, sourcePaths?, outputPath, decisions, resume? })` → Enforces a single active export session and exclusive output directory lock, streams throttled `process-progress` events via `ProgressSink`, and returns `ProcessReport` (including `hardlinksCreated`, `albumCopiesFallback`, `resumedCount`, `errors`, and `warnings`).
+  - `start_export({ sourcePath?, sourcePaths?, outputPath, decisions, resume? })` → Enforces a single active export session and exclusive output directory lock, streams throttled `process-progress` events across Deduplicating, Preparing export, and Extraction via `ProgressSink`, and returns `ProcessReport` (including `hardlinksCreated`, `albumCopiesFallback`, `resumedCount`, `errors`, and `warnings`).
   - `cancel_export()` → Signals the active session's `CancelToken` via `ExportCancelState` so reader threads and ExifTool workers shut down cleanly while flushing the checkpoint to disk.
   - `save_json_report({ path, content })` → Writes a `.json` report chosen via Tauri's native Save dialog (enforcing a `.json` extension and 50 MB size cap).
   - `check_for_update()` / `install_update()` → Queries GitHub Releases API, locks the verified platform asset + `SHA256SUMS.txt` + `SHA256SUMS.txt.sig` URLs in Rust managed state (`VerifiedUpdateState`), verifies the Ed25519 signature over `SHA256SUMS.txt`, streams the installer with a 250 MB cap, verifies SHA-256, and launches/mounts natively.
@@ -309,6 +325,8 @@ takeout-studio/
 │   └── screenshots/                    # README application screenshots
 ├── public/
 │   └── icon.png                        # Titlebar icon asset
+├── scripts/
+│   └── gen_stress_takeout.py           # Zero-dependency 200,000-file Multi-ZIP Takeout stress generator
 ├── src/
 │   ├── api/                            # Centralized Tauri invoke/listen wrappers
 │   │   ├── events.ts
@@ -325,9 +343,9 @@ takeout-studio/
 │   │   └── UpdateModal.tsx             # Formatted Markdown changelog & verified update modal
 │   ├── contracts/                      # Shared TypeScript IPC interfaces
 │   ├── screens/
-│   │   ├── ImportAnalyzeScreen.tsx     # Sources (import, drag-drop, scan & summary)
+│   │   ├── ImportAnalyzeScreen.tsx     # Sources (import, drag-drop, live scan progress & summary)
 │   │   ├── ReviewScreen.tsx            # Two-pane categorized findings, rules & file inspector
-│   │   ├── ProcessExportScreen.tsx     # Destination, preflight, checkpoints, hardlinks & progress
+│   │   ├── ProcessExportScreen.tsx     # 2-column setup, sticky preflight, checkpoints, hardlinks & 2×2 telemetry
 │   │   ├── ReportsScreen.tsx           # Done summary, warnings, wrapped error table, native JSON save & retry
 │   │   └── SettingsScreen.tsx          # Themes, updates, privacy, about & technical details
 │   ├── store/
@@ -344,7 +362,7 @@ takeout-studio/
 │   ├── src/
 │   │   ├── processor/
 │   │   │   ├── mod.rs                  # Slim export orchestrator, lock/checkpoint setup & scoped worker dispatch
-│   │   │   ├── plan.rs                 # Shared classify_sources, O(1) SidecarIndex, skip-before-dedup & ExportPlan
+│   │   │   ├── plan.rs                 # Shared classify_sources, per-source ZIP batching, O(1) SidecarIndex & ExportPlan
 │   │   │   ├── execute.rs              # Unified Disk/ZIP/TGZ/retry execution, metadata & checkpoint recording
 │   │   │   ├── cancel.rs               # Per-session CancelToken, single-session lock & SessionGuard
 │   │   │   ├── paths.rs                # Overlap guard, symlink-safe disk mounts & OS/APFS file times
@@ -353,23 +371,23 @@ takeout-studio/
 │   │   │   ├── output.rs               # Destination layout, case-aware collision naming & album hardlinks
 │   │   │   ├── queue.rs                # Bounded deadlock-free Condvar queue for .tgz handoff
 │   │   │   └── progress.rs             # ProgressSink trait & work-weighted throttled ETA telemetry
-│   │   ├── lib.rs                      # Tauri command registration, save_json_report & restricted open_folder
+│   │   ├── lib.rs                      # Tauri commands, 8 MB Rayon pool, panic logger, save_json_report & open_folder
 │   │   ├── models.rs                   # Strict Serde enums & IPC payload structs
 │   │   ├── archive.rs                  # Multi-folder / ZIP / TGZ layer, atomic staging, path guards & infer
 │   │   ├── checkpoint.rs               # Atomic two-stage JSONL crash-resume, OutputDirLock & BLAKE3 config hash
-│   │   ├── scanner.rs                  # Parallel health auditor wired to shared classifier & SidecarIndex
+│   │   ├── scanner.rs                  # Per-source batched health auditor with live scan-progress events
 │   │   ├── matcher.rs                  # 5-pass fuzzy JSON sidecar matcher & Trash detection
 │   │   ├── dates.rs                    # kamadak-exif (+ OffsetTimeOriginal), regex & BOM strip
 │   │   ├── timezone.rs                 # Offline GPS-to-IANA + DST lookup (tzf-rs + chrono-tz)
-│   │   ├── dedup.rs                    # 3-stage BLAKE3 dedup & canonical album group selection
+│   │   ├── dedup.rs                    # Per-source 3-stage BLAKE3 dedup with live progress & album group selection
 │   │   ├── updater.rs                  # Ed25519 + SHA-256 authenticated GitHub Releases updater
 │   │   └── tests.rs                    # 31 unit, security, integrity, signature, resume & E2E export tests
-│   ├── Cargo.toml                      # Rust dependencies
+│   ├── Cargo.toml                      # Rust dependencies (Edition 2024, GPL-3.0-only)
 │   ├── tauri.conf.json                 # Base cross-platform Tauri config, CSP & Linux .deb ExifTool dependency
 │   ├── tauri.windows.conf.json         # Windows-specific Mica frameless window & ExifTool bundle
 │   └── tauri.macos.conf.json           # macOS Overlay titlebar & pure-Perl ExifTool resource config
 ├── .gitattributes                      # Linguist rules for vendored ExifTool resources
-├── LICENSE                             # MIT License
+├── LICENSE                             # GNU General Public License v3.0 (GPL-3.0-only)
 ├── package.json                        # Frontend scripts & dependencies
 └── README.md
 ```
@@ -391,7 +409,7 @@ takeout-studio/
 
 ```bash
 # 1. Clone and install frontend dependencies
-git clone https://github.com/nuweshhh/takeout-studio.git
+git clone [https://github.com/nuweshhh/takeout-studio.git](https://github.com/nuweshhh/takeout-studio.git)
 cd takeout-studio
 npm install
 
@@ -406,6 +424,9 @@ npm run tauri dev
 
 # 4. Build standalone installers for your current OS
 npm run tauri build
+
+# 5. Optional: generate a 200,000-file synthetic Multi-ZIP stress set
+python scripts/gen_stress_takeout.py --out ./stress-takeout-200k --media 100000 --parts 10
 ```
 
 ### Continuous Integration & Releases
@@ -485,8 +506,7 @@ Contributions, bug reports, and feature suggestions are welcome:
 
 ### License
 
-- **Takeout Studio source code:** Licensed under the [MIT License](LICENSE).
-- **Slint GUI port (`native/`):** By Loki Δ∇∆ ([LokiAnomaly](https://github.com/LokiAnomaly/takeout-studio)), licensed under [GPL-3.0-or-later](native/LICENSE). It compiles the MIT-licensed engine from `src-tauri/`. See the [Slint port README](native/README.md).
+- **Takeout Studio source code:** Licensed under the **[GNU General Public License v3.0 (GPL-3.0-only)](LICENSE)** starting with `v1.0.0`. You are free to use, study, share, and modify this software under the terms of GPL-3.0, provided that any redistributed derivatives remain open source under GPL-3.0. *(Releases prior to `v1.0.0` were published under the MIT License.)*
 - **Bundled ExifTool (Windows & macOS):** Release builds bundle [ExifTool](https://exiftool.org/) by Phil Harvey, dual-licensed under the GNU GPL (v1 or later) and the Artistic License (same terms as Perl). See `src-tauri/resources/THIRD-PARTY-LICENSES.txt` for details.
 
 ### Author & Acknowledgements

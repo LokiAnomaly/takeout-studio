@@ -188,6 +188,55 @@ pub(crate) fn find_best_mount_disk<'a>(
     }
 }
 
+/// Returns available free bytes for `target`, supporting local drives, mapped network
+/// drives (`X:\`), and UNC shares (`\\SERVER\share\`) on Windows via `GetDiskFreeSpaceExW`.
+/// Returns `None` if free space cannot be determined (never misreports `0` bytes).
+pub(crate) fn available_space_for_path(target: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+
+        // Walk up to the deepest existing ancestor so not-yet-created folders still resolve.
+        let query_path = target.ancestors().find(|p| p.exists()).unwrap_or(target);
+
+        let mut wide: Vec<u16> = query_path.as_os_str().encode_wide().collect();
+        wide.push(0);
+
+        let mut free_bytes: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_bytes,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return Some(free_bytes);
+        }
+
+        // Fallback to sysinfo for local mounts if Win32 returned an error
+        let disks = Disks::new_with_refreshed_list().ok()?;
+        find_best_mount_disk(&disks, target).map(|d| d.available_space())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let disks = Disks::new_with_refreshed_list().ok()?;
+        find_best_mount_disk(&disks, target).map(|d| d.available_space())
+    }
+}
+
 fn detect_disk_kind_for_path(disks: &Disks, target: &Path) -> DiskKind {
     find_best_mount_disk(disks, target)
         .map(|d| d.kind())
