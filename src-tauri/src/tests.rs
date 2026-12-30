@@ -2,7 +2,10 @@ use crate::archive;
 use crate::checkpoint::{self, CheckpointWriter};
 use crate::dates;
 use crate::matcher::{self, DetailedMatch};
-use crate::models::{ProcessProgress, ReviewDecisions};
+use crate::models::{
+    AlbumMode, AmbiguousRule, DuplicateRule, MissingDateRule, OutputMode, ProcessProgress,
+    ReviewDecisions, SuspiciousDateRule, TimezoneMode,
+};
 use crate::processor::{self, CancelToken, ExportCancelState, ProgressSink};
 use crate::scanner;
 use crate::timezone;
@@ -106,18 +109,18 @@ fn append_tar_bytes<W: Write>(tar: &mut TarBuilder<W>, path: &str, data: &[u8]) 
 
 fn default_test_decisions() -> ReviewDecisions {
     ReviewDecisions {
-        missing_date_rule: "parse_filename".into(),
-        duplicate_rule: "keep_first".into(),
-        ambiguous_rule: "skip".into(),
+        missing_date_rule: MissingDateRule::ParseFilename,
+        duplicate_rule: DuplicateRule::KeepFirst,
+        ambiguous_rule: AmbiguousRule::Skip,
         skip_trash: true,
         write_favorites: true,
         write_people_tags: true,
-        output_mode: "year_month".into(),
-        album_mode: "hardlink".into(),
+        output_mode: OutputMode::YearMonth,
+        album_mode: AlbumMode::Hardlink,
         fix_wrong_extensions: true,
         skip_corrupted: true,
-        suspicious_date_rule: "keep_as_is".into(),
-        timezone_mode: "gps_then_local".into(),
+        suspicious_date_rule: SuspiciousDateRule::KeepAsIs,
+        timezone_mode: TimezoneMode::GpsThenLocal,
     }
 }
 
@@ -532,7 +535,7 @@ fn checkpoint_recovers_from_truncated_crash_line_size_mismatch_and_config_change
 
     // Changing output_mode should flag config_matches = false
     let mut changed = decisions.clone();
-    changed.output_mode = "flat".into();
+    changed.output_mode = OutputMode::Flat;
     let info_changed = checkpoint::inspect_checkpoint(&temp_dir, &[], Some(&changed)).unwrap();
     assert!(!info_changed.config_matches);
 
@@ -878,7 +881,7 @@ fn e2e_cancel_and_checkpoint_resume_completes_without_duplicates() {
 
     let sources = vec![src_dir.to_string_lossy().into_owned()];
     let mut decisions = default_test_decisions();
-    decisions.timezone_mode = "utc".into();
+    decisions.timezone_mode = TimezoneMode::Utc;
 
     // 1. Verify mid-pipeline cancellation exits cleanly with cancelled = true
     let cancel_token = CancelToken::new();
@@ -1032,7 +1035,7 @@ fn e2e_resume_rejects_mismatched_config_hash() {
 
     // Attempt to resume with a different output_mode -> backend must reject
     let mut changed = original_decisions;
-    changed.output_mode = "flat".into();
+    changed.output_mode = OutputMode::Flat;
     let sink = RecordingSink::new();
     let cancel = CancelToken::new();
 
@@ -1071,8 +1074,8 @@ fn e2e_preserves_existing_camera_exif_when_sidecar_is_missing() {
 
     let sources = vec![src_dir.to_string_lossy().into_owned()];
     let mut decisions = default_test_decisions();
-    decisions.missing_date_rule = "parse_filename".into();
-    decisions.output_mode = "year_month".into();
+    decisions.missing_date_rule = MissingDateRule::ParseFilename;
+    decisions.output_mode = OutputMode::YearMonth;
 
     let sink = RecordingSink::new();
     let cancel = CancelToken::new();
@@ -1134,21 +1137,22 @@ fn stamps_macos_creation_and_modification_timestamps() {
 }
 
 #[test]
-fn review_decisions_validates_known_values_and_rejects_invalid_strings() {
-    let valid = default_test_decisions();
-    assert!(valid.validate().is_ok());
+fn review_decisions_serde_accepts_valid_enums_and_rejects_invalid_strings() {
+    let valid_json = r#"{
+        "missingDateRule": "parse_filename",
+        "duplicateRule": "keep_first",
+        "ambiguousRule": "skip",
+        "outputMode": "year_month",
+        "albumMode": "hardlink",
+        "suspiciousDateRule": "keep_as_is",
+        "timezoneMode": "gps_then_local"
+    }"#;
+    let parsed: ReviewDecisions = serde_json::from_str(valid_json).unwrap();
+    assert_eq!(parsed.output_mode, OutputMode::YearMonth);
+    assert_eq!(parsed.album_mode, AlbumMode::Hardlink);
 
-    let mut bad_output = valid.clone();
-    bad_output.output_mode = "invalid_layout".into();
-    assert!(bad_output.validate().is_err());
-
-    let mut bad_tz = valid.clone();
-    bad_tz.timezone_mode = "mars_time".into();
-    assert!(bad_tz.validate().is_err());
-
-    let mut bad_album = valid;
-    bad_album.album_mode = "symlink".into();
-    assert!(bad_album.validate().is_err());
+    let invalid_json = valid_json.replace("year_month", "invalid_layout");
+    assert!(serde_json::from_str::<ReviewDecisions>(&invalid_json).is_err());
 }
 
 #[test]
@@ -1237,7 +1241,7 @@ fn e2e_surfaces_album_link_failure_and_does_not_checkpoint_incomplete_job() {
 
     let sources = vec![src_dir.to_string_lossy().into_owned()];
     let mut decisions = default_test_decisions();
-    decisions.timezone_mode = "utc".into();
+    decisions.timezone_mode = TimezoneMode::Utc;
 
     let sink = RecordingSink::new();
     let cancel = CancelToken::new();
@@ -1292,7 +1296,7 @@ fn e2e_surfaces_exiftool_failure_and_does_not_checkpoint_failed_file() {
 
     let sources = vec![src_dir.to_string_lossy().into_owned()];
     let mut decisions = default_test_decisions();
-    decisions.timezone_mode = "utc".into();
+    decisions.timezone_mode = TimezoneMode::Utc;
 
     let preflight =
         processor::check_preflight(None, &sources, &out_dir.to_string_lossy(), Some(&decisions));
@@ -1351,9 +1355,9 @@ fn c1_skip_albums_and_dedup_never_drops_timeline_copy_in_either_order() {
     .unwrap();
 
     let mut decisions = default_test_decisions();
-    decisions.album_mode = "skip_albums".into();
-    decisions.duplicate_rule = "keep_first".into();
-    decisions.timezone_mode = "utc".into();
+    decisions.album_mode = AlbumMode::SkipAlbums;
+    decisions.duplicate_rule = DuplicateRule::KeepFirst;
+    decisions.timezone_mode = TimezoneMode::Utc;
 
     // Test both source orderings: album-first and year-first
     for (idx, sources) in [
@@ -1420,10 +1424,10 @@ fn h1_keep_separate_with_keep_first_preserves_album_copy() {
 
     let sources = vec![src_dir.to_string_lossy().into_owned()];
     let mut decisions = default_test_decisions();
-    decisions.album_mode = "keep_separate".into();
-    decisions.duplicate_rule = "keep_first".into();
-    decisions.output_mode = "year_month".into();
-    decisions.timezone_mode = "utc".into();
+    decisions.album_mode = AlbumMode::KeepSeparate;
+    decisions.duplicate_rule = DuplicateRule::KeepFirst;
+    decisions.output_mode = OutputMode::YearMonth;
+    decisions.timezone_mode = TimezoneMode::Utc;
 
     let sink = RecordingSink::new();
     let cancel = CancelToken::new();
@@ -1475,7 +1479,7 @@ fn h3_retry_after_album_failure_reuses_primary_file_without_duplicates() {
 
     let sources = vec![src_dir.to_string_lossy().into_owned()];
     let mut decisions = default_test_decisions();
-    decisions.timezone_mode = "utc".into();
+    decisions.timezone_mode = TimezoneMode::Utc;
 
     let sink = RecordingSink::new();
     let cancel = CancelToken::new();
@@ -1553,4 +1557,33 @@ fn m4_long_prefix_matcher_does_not_cross_match_unrelated_long_filenames() {
         matcher::match_sidecar_detailed(&media, &jsons, &index),
         DetailedMatch::Missing
     );
+}
+
+#[test]
+fn updater_verifies_ed25519_signature_and_rejects_tampering() {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+    let pubkey_hex: String = signing_key
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
+
+    let payload =
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Takeout_Studio.exe\n";
+    let sig_hex: String = signing_key
+        .sign(payload)
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
+
+    assert!(updater::verify_checksums_signature(payload, &sig_hex, &pubkey_hex).is_ok());
+
+    let tampered =
+        b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  Takeout_Studio.exe\n";
+    assert!(updater::verify_checksums_signature(tampered, &sig_hex, &pubkey_hex).is_err());
+    assert!(updater::verify_checksums_signature(payload, "deadbeef", &pubkey_hex).is_err());
 }

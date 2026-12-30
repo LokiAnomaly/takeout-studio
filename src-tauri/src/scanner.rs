@@ -1,11 +1,10 @@
-use crate::archive::{self, ArchiveEntry, EntrySource, ZipCache};
+use crate::archive::{self, EntrySource, ZipCache};
 use crate::dates;
 use crate::dedup;
-use crate::matcher::{self, DetailedMatch};
+use crate::matcher::DetailedMatch;
 use crate::models::ScanSummary;
+use crate::processor;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 
 struct ItemAudit {
     ready: bool,
@@ -24,13 +23,12 @@ pub fn scan_directory(root: &str) -> Result<ScanSummary, String> {
 }
 
 /// Scans one or more folders, `.zip`, and/or `.tgz`/`.tar.gz` archives
-/// with cross-source sidecar matching.
+/// using the shared source classifier and O(1) sidecar index.
 pub fn scan_sources(paths: &[String]) -> Result<ScanSummary, String> {
-    let collected = archive::collect_sources(paths, true, true)?;
+    let mut collected = archive::collect_sources(paths, true, true)?;
     let is_zip_archive = collected.contains_archive;
-    let source_mode = collected.source_mode;
-    let preloaded_jsons = collected.preloaded_jsons;
-    let tgz_audits = collected.tgz_audits;
+    let source_mode = collected.source_mode.clone();
+    let tgz_audits = std::mem::take(&mut collected.tgz_audits);
 
     let (_, source_label) = archive::format_source_label(
         paths,
@@ -39,67 +37,11 @@ pub fn scan_sources(paths: &[String]) -> Result<ScanSummary, String> {
         collected.tgz_count,
     );
 
-    let mut total_bytes: u64 = 0;
-    let mut photos_found: u64 = 0;
-    let mut videos_found: u64 = 0;
-    let mut json_sidecars: u64 = 0;
-    let mut ignored_files: u64 = 0;
+    let classified = processor::classify_sources(collected, true);
+    let sidecars = &classified.sidecars;
 
-    let mut media_entries: Vec<ArchiveEntry> = Vec::new();
-    let mut trash_files: Vec<String> = Vec::new();
-    let mut json_logical_set: HashSet<PathBuf> = HashSet::new();
-    let mut json_lookup: HashMap<PathBuf, Vec<(usize, ArchiveEntry)>> = HashMap::new();
-    let mut album_dirs: HashSet<PathBuf> = HashSet::new();
-
-    for entry in collected.entries {
-        total_bytes += entry.size;
-
-        let is_photo = archive::is_photo_path(&entry.logical_path);
-        let is_video = !is_photo && archive::is_video_path(&entry.logical_path);
-
-        if is_photo || is_video {
-            if matcher::is_in_trash_folder(&entry.logical_path) {
-                trash_files.push(entry.display_path());
-                continue;
-            }
-
-            if is_photo {
-                photos_found += 1;
-                if let Some(parent) = entry.logical_path.parent()
-                    && !parent.as_os_str().is_empty()
-                {
-                    let folder_name = parent
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_default();
-                    let lower = folder_name.to_ascii_lowercase();
-                    if !lower.starts_with("photos from ")
-                        && lower != "google photos"
-                        && lower != "takeout"
-                    {
-                        album_dirs.insert(parent.to_path_buf());
-                    }
-                }
-            } else {
-                videos_found += 1;
-            }
-
-            media_entries.push(entry);
-        } else if archive::is_json_path(&entry.logical_path) {
-            json_sidecars += 1;
-            json_logical_set.insert(entry.logical_path.clone());
-            json_lookup
-                .entry(entry.logical_path.clone())
-                .or_default()
-                .push((entry.source_id, entry));
-        } else {
-            ignored_files += 1;
-        }
-    }
-
-    let dir_index = matcher::build_json_index(&json_logical_set);
-
-    let audits: Vec<ItemAudit> = media_entries
+    let audits: Vec<ItemAudit> = classified
+        .media_entries
         .par_iter()
         .map_init(ZipCache::new, |cache, entry| {
             let display = entry.display_path();
@@ -157,30 +99,12 @@ pub fn scan_sources(paths: &[String]) -> Result<ScanSummary, String> {
                 };
             }
 
-            match matcher::match_sidecar_detailed(
-                &entry.logical_path,
-                &json_logical_set,
-                &dir_index,
-            ) {
+            match sidecars.match_media(&entry.logical_path) {
                 DetailedMatch::Matched(json_logical) => {
-                    let json_raw = preloaded_jsons
-                        .get(&(entry.source_id, json_logical.clone()))
-                        .or_else(|| {
-                            preloaded_jsons
-                                .iter()
-                                .find(|((_, p), _)| p == &json_logical)
-                                .map(|(_, v)| v)
-                        })
-                        .cloned()
-                        .or_else(|| {
-                            json_lookup.get(&json_logical).and_then(|cands| {
-                                cands
-                                    .iter()
-                                    .find(|(sid, _)| *sid == entry.source_id)
-                                    .or_else(|| cands.first())
-                                    .and_then(|(_, je)| je.read_to_string(cache).ok())
-                            })
-                        });
+                    let json_raw = sidecars
+                        .read_sidecar(&json_logical, entry.source_id, cache)
+                        .ok()
+                        .flatten();
 
                     let suspicious_date = json_raw
                         .as_deref()
@@ -256,24 +180,24 @@ pub fn scan_sources(paths: &[String]) -> Result<ScanSummary, String> {
         }
     }
 
-    let duplicate_files = dedup::find_duplicates_entries(&media_entries);
+    let duplicate_files = dedup::find_duplicates_entries(&classified.media_entries);
 
     Ok(ScanSummary {
         source_path: source_label,
         source_paths: paths.to_vec(),
         is_zip_archive,
         source_mode,
-        total_bytes,
-        photos_found,
-        videos_found,
-        json_sidecars,
-        albums_found: album_dirs.len() as u64,
-        ignored_files,
+        total_bytes: classified.total_bytes,
+        photos_found: classified.photos_found,
+        videos_found: classified.videos_found,
+        json_sidecars: classified.json_sidecars,
+        albums_found: classified.album_dirs.len() as u64,
+        ignored_files: classified.ignored_files,
         ready_to_process,
         missing_dates: missing_files.len() as u64,
         possible_duplicates: duplicate_files.len() as u64,
         ambiguous_matches: ambiguous_files.len() as u64,
-        trash_files_found: trash_files.len() as u64,
+        trash_files_found: classified.trash_files.len() as u64,
         existing_exif_count: existing_exif_files.len() as u64,
         corrupted_files_found: corrupted_files.len() as u64,
         suspicious_dates_found: suspicious_date_files.len() as u64,
@@ -281,11 +205,11 @@ pub fn scan_sources(paths: &[String]) -> Result<ScanSummary, String> {
         missing_files,
         duplicate_files,
         ambiguous_files,
-        trash_files,
+        trash_files: classified.trash_files,
         existing_exif_files,
         corrupted_files,
         suspicious_date_files,
         wrong_extension_files,
-        scan_warnings: collected.scan_warnings,
+        scan_warnings: classified.scan_warnings,
     })
 }

@@ -4,20 +4,137 @@ fn default_true() -> bool {
     true
 }
 
-fn default_output_mode() -> String {
-    "preserve".to_string()
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingDateRule {
+    #[default]
+    ParseFilename,
+    UseFolderYear,
+    KeepAsIs,
+    Skip,
 }
 
-fn default_album_mode() -> String {
-    "keep_separate".to_string()
+impl MissingDateRule {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ParseFilename => "parse_filename",
+            Self::UseFolderYear => "use_folder_year",
+            Self::KeepAsIs => "keep_as_is",
+            Self::Skip => "skip",
+        }
+    }
 }
 
-fn default_suspicious_date_rule() -> String {
-    "keep_as_is".to_string()
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicateRule {
+    #[default]
+    KeepFirst,
+    KeepAll,
 }
 
-fn default_timezone_mode() -> String {
-    "gps_then_local".to_string()
+impl DuplicateRule {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KeepFirst => "keep_first",
+            Self::KeepAll => "keep_all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AmbiguousRule {
+    #[default]
+    Skip,
+    UseFirstMatch,
+}
+
+impl AmbiguousRule {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::UseFirstMatch => "use_first_match",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputMode {
+    #[default]
+    Preserve,
+    YearMonth,
+    Flat,
+}
+
+impl OutputMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preserve => "preserve",
+            Self::YearMonth => "year_month",
+            Self::Flat => "flat",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AlbumMode {
+    #[default]
+    KeepSeparate,
+    Hardlink,
+    Merge,
+    SkipAlbums,
+}
+
+impl AlbumMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KeepSeparate => "keep_separate",
+            Self::Hardlink => "hardlink",
+            Self::Merge => "merge",
+            Self::SkipAlbums => "skip_albums",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SuspiciousDateRule {
+    #[default]
+    KeepAsIs,
+    FallbackFilename,
+    WriteAnyway,
+}
+
+impl SuspiciousDateRule {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KeepAsIs => "keep_as_is",
+            Self::FallbackFilename => "fallback_filename",
+            Self::WriteAnyway => "write_anyway",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TimezoneMode {
+    #[default]
+    GpsThenLocal,
+    Local,
+    Utc,
+}
+
+impl TimezoneMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GpsThenLocal => "gps_then_local",
+            Self::Local => "local",
+            Self::Utc => "utc",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,77 +181,27 @@ pub struct ScanSummary {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewDecisions {
-    pub missing_date_rule: String,
-    pub duplicate_rule: String,
-    pub ambiguous_rule: String,
+    pub missing_date_rule: MissingDateRule,
+    pub duplicate_rule: DuplicateRule,
+    pub ambiguous_rule: AmbiguousRule,
     #[serde(default = "default_true")]
     pub skip_trash: bool,
     #[serde(default = "default_true")]
     pub write_favorites: bool,
     #[serde(default = "default_true")]
     pub write_people_tags: bool,
-    #[serde(default = "default_output_mode")]
-    pub output_mode: String,
-    #[serde(default = "default_album_mode")]
-    pub album_mode: String,
+    #[serde(default)]
+    pub output_mode: OutputMode,
+    #[serde(default)]
+    pub album_mode: AlbumMode,
     #[serde(default = "default_true")]
     pub fix_wrong_extensions: bool,
     #[serde(default = "default_true")]
     pub skip_corrupted: bool,
-    #[serde(default = "default_suspicious_date_rule")]
-    pub suspicious_date_rule: String,
-    #[serde(default = "default_timezone_mode")]
-    pub timezone_mode: String,
-}
-
-impl ReviewDecisions {
-    /// Validates all constrained choice fields at the backend command boundary
-    /// so invalid strings cannot silently fall through into export logic or config hashes.
-    pub fn validate(&self) -> Result<(), String> {
-        if !matches!(
-            self.missing_date_rule.as_str(),
-            "parse_filename" | "use_folder_year" | "keep_as_is" | "skip"
-        ) {
-            return Err(format!(
-                "Invalid missingDateRule: '{}'",
-                self.missing_date_rule
-            ));
-        }
-        if !matches!(self.duplicate_rule.as_str(), "keep_first" | "keep_all") {
-            return Err(format!("Invalid duplicateRule: '{}'", self.duplicate_rule));
-        }
-        if !matches!(self.ambiguous_rule.as_str(), "skip" | "use_first_match") {
-            return Err(format!("Invalid ambiguousRule: '{}'", self.ambiguous_rule));
-        }
-        if !matches!(
-            self.output_mode.as_str(),
-            "preserve" | "year_month" | "flat"
-        ) {
-            return Err(format!("Invalid outputMode: '{}'", self.output_mode));
-        }
-        if !matches!(
-            self.album_mode.as_str(),
-            "keep_separate" | "hardlink" | "merge" | "skip_albums"
-        ) {
-            return Err(format!("Invalid albumMode: '{}'", self.album_mode));
-        }
-        if !matches!(
-            self.suspicious_date_rule.as_str(),
-            "keep_as_is" | "fallback_filename" | "write_anyway"
-        ) {
-            return Err(format!(
-                "Invalid suspiciousDateRule: '{}'",
-                self.suspicious_date_rule
-            ));
-        }
-        if !matches!(
-            self.timezone_mode.as_str(),
-            "gps_then_local" | "local" | "utc"
-        ) {
-            return Err(format!("Invalid timezoneMode: '{}'", self.timezone_mode));
-        }
-        Ok(())
-    }
+    #[serde(default)]
+    pub suspicious_date_rule: SuspiciousDateRule,
+    #[serde(default)]
+    pub timezone_mode: TimezoneMode,
 }
 
 #[derive(Debug, Clone, Serialize)]

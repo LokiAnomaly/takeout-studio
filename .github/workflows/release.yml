@@ -137,9 +137,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Generate and upload SHA256SUMS.txt
+      - name: Generate, sign, and upload SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           TAG_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
@@ -156,7 +157,7 @@ jobs:
           mkdir -p release-assets
           cd release-assets
 
-          echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name != "SHA256SUMS.txt") | "\(.id)\t\(.name)"' | while IFS=$'\t' read -r ASSET_ID ASSET_NAME; do
+          echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name != "SHA256SUMS.txt" and .name != "SHA256SUMS.txt.sig") | "\(.id)\t\(.name)"' | while IFS=$'\t' read -r ASSET_ID ASSET_NAME; do
             echo "Downloading $ASSET_NAME..."
             curl -fsSL \
               -H "Authorization: Bearer $GH_TOKEN" \
@@ -178,3 +179,26 @@ jobs:
             -H "Content-Type: text/plain" \
             --data-binary @SHA256SUMS.txt \
             "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=SHA256SUMS.txt" > /dev/null
+
+          # Sign SHA256SUMS.txt with Ed25519 private key
+          if [ -n "${RELEASE_SIGNING_KEY:-}" ]; then
+            printf '%s\n' "$RELEASE_SIGNING_KEY" > /tmp/release-signing.pem
+            chmod 600 /tmp/release-signing.pem
+            openssl pkeyutl -sign -inkey /tmp/release-signing.pem -rawin -in SHA256SUMS.txt \
+              | od -An -tx1 | tr -d ' \n' > SHA256SUMS.txt.sig
+            rm -f /tmp/release-signing.pem
+
+            OLD_SIG_ID=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name == "SHA256SUMS.txt.sig") | .id // empty')
+            if [ -n "$OLD_SIG_ID" ]; then
+              gh api -X DELETE "repos/$REPO/releases/assets/$OLD_SIG_ID"
+            fi
+
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: text/plain" \
+              --data-binary @SHA256SUMS.txt.sig \
+              "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=SHA256SUMS.txt.sig" > /dev/null
+          else
+            echo "::error::RELEASE_SIGNING_KEY secret is not set; cannot sign SHA256SUMS.txt"
+            exit 1
+          fi

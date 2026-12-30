@@ -1,6 +1,6 @@
 use crate::archive;
 use crate::matcher;
-use crate::models::ReviewDecisions;
+use crate::models::{AlbumMode, OutputMode, ReviewDecisions};
 use crate::timezone::ResolvedTimestamp;
 use chrono::Datelike;
 use std::collections::HashSet;
@@ -118,9 +118,9 @@ pub(crate) fn compute_desired_dest(
     let file_name = apply_extension_override(raw_name, ext_override);
     let album_name = album_folder_name(logical_path);
 
-    match decisions.output_mode.as_str() {
-        "year_month" => {
-            if decisions.album_mode == "keep_separate"
+    match decisions.output_mode {
+        OutputMode::YearMonth => {
+            if decisions.album_mode == AlbumMode::KeepSeparate
                 && let Some(album) = album_name
             {
                 return out_root.join("Albums").join(album).join(file_name);
@@ -134,15 +134,15 @@ pub(crate) fn compute_desired_dest(
                 out_root.join("Unknown Date").join(file_name)
             }
         }
-        "flat" => {
-            if decisions.album_mode == "keep_separate"
+        OutputMode::Flat => {
+            if decisions.album_mode == AlbumMode::KeepSeparate
                 && let Some(album) = album_name
             {
                 return out_root.join("Albums").join(album).join(file_name);
             }
             out_root.join(file_name)
         }
-        _ => {
+        OutputMode::Preserve => {
             let mut dest = out_root.join(logical_path);
             if ext_override.is_some() {
                 dest.set_file_name(file_name);
@@ -208,7 +208,7 @@ pub(crate) fn materialize_album_links(
     let mut failed = Vec::new();
 
     for link in links {
-        let desired = if decisions.output_mode == "preserve" {
+        let desired = if decisions.output_mode == OutputMode::Preserve {
             let mut d = out_root.join(&link.logical_path);
             d.set_file_name(final_file_name);
             d
