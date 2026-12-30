@@ -125,7 +125,9 @@ export function ReviewScreen() {
     filePath: string;
   } | null>(null);
 
-  const navItemRefs = useRef<Partial<Record<ReviewItemId, HTMLButtonElement | null>>>({});
+  const navItemRefs = useRef<
+    Partial<Record<ReviewItemId, HTMLButtonElement | null>>
+  >({});
 
   const visibleNavOrder = useMemo<ReviewItemId[]>(() => {
     const order: ReviewItemId[] = [
@@ -227,8 +229,6 @@ export function ReviewScreen() {
     );
   }
 
-  
-
   const activeFileList: string[] = (() => {
     switch (selectedId) {
       case "missing": {
@@ -300,31 +300,43 @@ export function ReviewScreen() {
           navItemRefs.current[id] = el;
         }}
         type="button"
+        aria-current={active ? "page" : undefined}
         onClick={() => setSelectedId(id)}
         onKeyDown={(e) => handleNavKeyDown(e, id)}
-        className={`relative w-full h-9 px-3 rounded-[6px] flex items-center justify-between gap-2 text-left transition-colors duration-120 cursor-pointer ${
+        className={`group relative w-full h-9 px-3 rounded-[6px] border flex items-center justify-between gap-2 text-left transition-colors duration-120 cursor-pointer ${
           active
-            ? "bg-[var(--surface-3)] text-[var(--text-primary)] font-medium"
-            : "text-[var(--text-secondary)] hover:bg-[var(--surface-3)] hover:text-[var(--text-primary)]"
+            ? "bg-[var(--surface-3)] border-[var(--border-strong)] text-[var(--text-primary)] font-medium"
+            : "bg-[var(--surface-1)]/40 border-transparent text-[var(--text-primary)]/85 hover:bg-[var(--surface-2)] hover:border-[var(--border)] hover:text-[var(--text-primary)]"
         }`}
       >
         {active && (
           <span
             aria-hidden="true"
-            className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full bg-[var(--accent)]"
+            className="absolute left-0 top-1.5 bottom-1.5 w-[2.5px] rounded-full bg-[var(--accent)]"
           />
         )}
         <span className="text-[13px] truncate">{label}</span>
-        {typeof count === "number" && (
+        {typeof count === "number" ? (
           <span
-            className={`ts-caption tabular-nums shrink-0 ${
+            className={`px-1.5 py-0.5 rounded text-[11px] leading-none tabular-nums shrink-0 ${
               count > 0
-                ? "text-[var(--text-primary)] font-medium"
+                ? active
+                  ? "bg-[var(--surface-1)] text-[var(--text-primary)] font-semibold"
+                  : "bg-[var(--surface-2)] text-[var(--text-primary)] font-medium"
                 : "text-[var(--text-muted)]"
             }`}
           >
             {count.toLocaleString()}
           </span>
+        ) : (
+          <ChevronRight
+            className={`w-3.5 h-3.5 shrink-0 transition-opacity ${
+              active
+                ? "text-[var(--text-primary)] opacity-80"
+                : "text-[var(--text-muted)] opacity-0 group-hover:opacity-80"
+            }`}
+            strokeWidth={1.5}
+          />
         )}
       </button>
     );
@@ -365,12 +377,15 @@ export function ReviewScreen() {
           </Banner>
         )}
 
-        <div className="grid grid-cols-1 @[1000px]:grid-cols-[320px_minmax(0,1fr)] gap-6 items-start">
+        <div className="grid grid-cols-1 @[1000px]:grid-cols-[300px_minmax(0,1fr)] gap-6 items-start">
           {/* Left Pane: Categories */}
-          <div className="space-y-5">
+          <nav
+            aria-label="Review categories"
+            className="rounded-[8px] border border-[var(--border)] bg-[var(--surface-1)] p-2.5 space-y-4"
+          >
             {needsDecision.length > 0 && (
               <div className="space-y-1">
-                <div className="px-3 pb-1 ts-caption font-medium text-[var(--text-muted)]">
+                <div className="px-2.5 pt-0.5 pb-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)] select-none">
                   Needs your decision
                 </div>
                 {needsDecision.map((item) =>
@@ -379,8 +394,14 @@ export function ReviewScreen() {
               </div>
             )}
 
-            <div className="space-y-1">
-              <div className="px-3 pb-1 ts-caption font-medium text-[var(--text-muted)]">
+            <div
+              className={`space-y-1 ${
+                needsDecision.length > 0
+                  ? "pt-3 border-t border-[var(--border)]"
+                  : ""
+              }`}
+            >
+              <div className="px-2.5 pt-0.5 pb-1 text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)] select-none">
                 Export settings
               </div>
               {renderNavRow("timezone", "Timezone conversion")}
@@ -388,11 +409,12 @@ export function ReviewScreen() {
             </div>
 
             {nothingFound.length > 0 && (
-              <div className="space-y-1">
+              <div className="pt-3 border-t border-[var(--border)] space-y-1">
                 <button
                   type="button"
+                  aria-expanded={showNothingFound}
                   onClick={() => setShowNothingFound((v) => !v)}
-                  className="w-full px-3 py-1.5 flex items-center justify-between ts-caption font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="w-full px-2.5 py-1 rounded-[5px] flex items-center justify-between text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)] transition-colors cursor-pointer"
                 >
                   <span>Nothing found ({nothingFound.length})</span>
                   {showNothingFound ? (
@@ -402,7 +424,7 @@ export function ReviewScreen() {
                   )}
                 </button>
                 {showNothingFound && (
-                  <div className="space-y-1">
+                  <div className="space-y-1 pt-0.5">
                     {nothingFound.map((item) =>
                       renderNavRow(item.id, item.label, item.count)
                     )}
@@ -410,7 +432,7 @@ export function ReviewScreen() {
                 )}
               </div>
             )}
-          </div>
+          </nav>
 
           {/* Right Pane: Active Detail */}
           <div className="space-y-5 min-w-0">
@@ -478,8 +500,6 @@ export function ReviewScreen() {
                     },
                   ]}
                 />
-
-                
               </div>
             )}
 

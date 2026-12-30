@@ -628,6 +628,11 @@ impl ExifWorker {
             return MetadataWriteOutcome::AlreadyCorrect;
         }
 
+        // Remove any stale `_exiftool_tmp` file left behind by a previously killed ExifTool run
+        let mut tmp_os = dest.as_os_str().to_os_string();
+        tmp_os.push("_exiftool_tmp");
+        let _ = fs::remove_file(PathBuf::from(tmp_os));
+
         args.push("-m".to_string());
         args.push("-overwrite_original".to_string());
         args.push(dest.to_string_lossy().into_owned());

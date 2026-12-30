@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tar::Archive as TarArchive;
 use zip::ZipArchive;
 
@@ -14,6 +15,7 @@ pub const MAX_JSON_SIDECAR_BYTES: u64 = 2 * 1024 * 1024; // 2 MB cap per JSON si
 const MAX_TOTAL_PRELOADED_JSON_BYTES: u64 = 128 * 1024 * 1024; // 128 MB cumulative TGZ JSON budget
 const HEADER_AUDIT_BYTES: usize = 65_536;
 pub const TEMP_PART_PREFIX: &str = ".ts-part-";
+static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const PHOTO_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "heic", "heif", "webp", "avif", "jxl", "gif", "bmp", "tif", "tiff",
@@ -86,14 +88,16 @@ pub fn has_unsafe_archive_component(path: &Path) -> bool {
     false
 }
 
-/// Builds a same-directory temporary staging path (`.ts-part-<filename>`) that preserves
-/// the original file extension so atomic renames and ExifTool format detection both work.
+/// Builds a short, same-directory temporary staging path (`.ts-part-<seq>.<ext>`)
+/// so near-255-byte filenames never overflow OS path limits while preserving the
+/// extension for ExifTool format detection.
 pub fn temp_part_path(dest: &Path) -> PathBuf {
-    let name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("output.tmp");
-    let part_name = format!("{}{}", TEMP_PART_PREFIX, name);
+    let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ext = dest.extension().and_then(|e| e.to_str());
+    let part_name = match ext {
+        Some(e) if e.len() <= 10 => format!("{}{}.{}", TEMP_PART_PREFIX, seq, e),
+        _ => format!("{}{}.tmp", TEMP_PART_PREFIX, seq),
+    };
     match dest.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(part_name),
         _ => PathBuf::from(part_name),
@@ -684,7 +688,7 @@ pub fn format_source_label(
 }
 
 /// Collects all entries across one or more folders, `.zip`, and/or `.tgz`/`.tar.gz` archives.
-/// Unreadable folder or archive entries are recorded in `scan_warnings` rather than silently omitted.
+/// Unreadable or unsafe folder/archive entries are recorded in `scan_warnings` rather than silently omitted.
 pub fn collect_sources(
     paths: &[String],
     compute_audits: bool,
@@ -789,16 +793,35 @@ pub fn collect_sources(
                 }
                 let entry_name = zf.name().to_string();
                 if entry_name.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+                    scan_warnings.push(ScanWarning {
+                        source: raw.clone(),
+                        entry: Some(format!("ZIP entry #{}", i)),
+                        reason: "Skipped ZIP entry containing unsafe control characters".into(),
+                    });
                     continue;
                 }
                 let safe_rel = match zf.enclosed_name() {
                     Some(p) => p,
-                    None => continue,
+                    None => {
+                        scan_warnings.push(ScanWarning {
+                            source: raw.clone(),
+                            entry: Some(entry_name),
+                            reason: "Skipped ZIP entry with unsafe path traversal".into(),
+                        });
+                        continue;
+                    }
                 };
-                if has_unsafe_path_chars(&safe_rel)
-                    || has_unsafe_archive_component(&safe_rel)
-                    || is_macos_metadata_artifact(&safe_rel)
-                {
+                if is_macos_metadata_artifact(&safe_rel) {
+                    continue;
+                }
+                if has_unsafe_path_chars(&safe_rel) || has_unsafe_archive_component(&safe_rel) {
+                    scan_warnings.push(ScanWarning {
+                        source: raw.clone(),
+                        entry: Some(entry_name),
+                        reason:
+                            "Skipped ZIP entry with unsafe path component (colon or reserved name)"
+                                .into(),
+                    });
                     continue;
                 }
                 let logical_path = normalize_logical_path(&safe_rel, None);
@@ -847,6 +870,11 @@ pub fn collect_sources(
                     }
                 };
                 let Some(safe_rel) = sanitize_tar_path(&raw_path) else {
+                    scan_warnings.push(ScanWarning {
+                        source: raw.clone(),
+                        entry: Some(raw_path.to_string_lossy().into_owned()),
+                        reason: "Skipped TGZ entry with unsafe path component (traversal, colon, or reserved name)".into(),
+                    });
                     continue;
                 };
                 if is_macos_metadata_artifact(&safe_rel) {

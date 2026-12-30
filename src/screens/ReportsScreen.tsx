@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { save } from "@tauri-apps/plugin-dialog";
 import { checkPreflight, openFolder } from "../api";
 import {
   FolderOpen,
@@ -85,7 +87,11 @@ export function ReportsScreen() {
     }
 
     let cancelled = false;
-    checkPreflight({ sourcePaths: retryParams.sourcePaths, outputPath: retryParams.outputPath, decisions: retryParams.decisions })
+    checkPreflight({
+      sourcePaths: retryParams.sourcePaths,
+      outputPath: retryParams.outputPath,
+      decisions: retryParams.decisions,
+    })
       .then((info) => {
         if (!cancelled) setRetryPreflight(info);
       })
@@ -216,17 +222,37 @@ export function ReportsScreen() {
     },
   ];
 
-  function handleSaveJson() {
+  async function handleSaveJson() {
     if (!processReport) return;
-    const blob = new Blob([JSON.stringify(processReport, null, 2)], {
-      type: "application/json",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "takeout-studio-report.json";
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const targetPath = await save({
+        title: "Save export report",
+        defaultPath: "takeout-studio-report.json",
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (!targetPath) return;
+
+      await invoke("save_json_report", {
+        path: targetPath,
+        content: JSON.stringify(processReport, null, 2),
+      });
+      showToast({
+        tone: "success",
+        title: "JSON report saved",
+        description: basename(targetPath),
+      });
+    } catch (err) {
+      showToast({
+        tone: "danger",
+        title: "Could not save JSON report",
+        description:
+          typeof err === "string"
+            ? err
+            : err instanceof Error
+            ? err.message
+            : "Failed to write report file.",
+      });
+    }
   }
 
   async function handleCopyReport() {
@@ -304,7 +330,7 @@ export function ReportsScreen() {
             )}
             <span>{copiedReport ? "Copied" : "Copy report"}</span>
           </Button>
-          <Button variant="secondary" onClick={handleSaveJson}>
+          <Button variant="secondary" onClick={() => void handleSaveJson()}>
             <Download className="w-4 h-4" strokeWidth={1.5} />
             <span>Save JSON log</span>
           </Button>
@@ -383,26 +409,27 @@ export function ReportsScreen() {
         />
 
         {exportWarnings.length > 0 && (
-  <Banner
-    tone="warning"
-    title={`Export completed with ${exportWarnings.length.toLocaleString()} ${
-      exportWarnings.length === 1 ? "warning" : "warnings"
-    }`}
-  >
-    <ul className="list-disc pl-4 space-y-0.5 font-mono ts-caption">
-      {exportWarnings.slice(0, 8).map((w, idx) => (
-        <li key={idx} className="break-all">
-          {w}
-        </li>
-      ))}
-    </ul>
-    {exportWarnings.length > 8 && (
-      <div className="mt-1 ts-caption text-[var(--text-muted)]">
-        and {(exportWarnings.length - 8).toLocaleString()} more (included in the JSON report)
-      </div>
-    )}
-  </Banner>
-)}
+          <Banner
+            tone="warning"
+            title={`Export completed with ${exportWarnings.length.toLocaleString()} ${
+              exportWarnings.length === 1 ? "warning" : "warnings"
+            }`}
+          >
+            <ul className="list-disc pl-4 space-y-0.5 font-mono ts-caption">
+              {exportWarnings.slice(0, 8).map((w, idx) => (
+                <li key={idx} className="break-all">
+                  {w}
+                </li>
+              ))}
+            </ul>
+            {exportWarnings.length > 8 && (
+              <div className="mt-1 ts-caption text-[var(--text-muted)]">
+                and {(exportWarnings.length - 8).toLocaleString()} more
+                (included in the JSON report)
+              </div>
+            )}
+          </Banner>
+        )}
 
         {/* Destination Path */}
         <section className="space-y-2">
@@ -433,14 +460,14 @@ export function ReportsScreen() {
             </div>
 
             <Panel padded={false} className="overflow-hidden">
-              <div className="max-h-72 overflow-y-auto">
-                <table className="w-full border-collapse text-left">
-                  <thead className="sticky top-0 bg-[var(--surface-1)] border-b border-[var(--border)]">
+              <div className="max-h-80 overflow-y-auto">
+                <table className="w-full table-fixed border-collapse text-left">
+                  <thead className="sticky top-0 z-10 bg-[var(--surface-1)] border-b border-[var(--border)]">
                     <tr>
-                      <th className="px-3 py-2 ts-caption font-medium text-[var(--text-muted)]">
+                      <th className="w-[38%] px-3 py-2 ts-caption font-medium text-[var(--text-muted)]">
                         File
                       </th>
-                      <th className="px-3 py-2 ts-caption font-medium text-[var(--text-muted)]">
+                      <th className="w-[62%] px-3 py-2 ts-caption font-medium text-[var(--text-muted)]">
                         Reason
                       </th>
                     </tr>
@@ -460,10 +487,10 @@ export function ReportsScreen() {
                         }}
                         className="hover:bg-[var(--surface-3)]"
                       >
-                        <td className="px-3 py-2 font-mono ts-caption text-[var(--text-secondary)] break-all select-text">
+                        <td className="px-3 py-2.5 align-top font-mono ts-caption text-[var(--text-primary)] break-all select-text">
                           {err.file}
                         </td>
-                        <td className="px-3 py-2 ts-caption text-[var(--danger)] select-text whitespace-nowrap">
+                        <td className="px-3 py-2.5 align-top ts-caption text-[var(--danger)] whitespace-normal break-words select-text leading-relaxed">
                           {err.reason}
                         </td>
                       </tr>

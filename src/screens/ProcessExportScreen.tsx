@@ -597,7 +597,7 @@ export function ProcessExportScreen() {
                 >
                   {preflight.exiftoolAvailable
                     ? "ExifTool ready for EXIF, GPS, and QuickTime metadata writes."
-                    : "ExifTool was not found — files will copy without metadata writes."}
+                    : "ExifTool was not found — files will copy without metadata writes and each affected file will be reported as an error."}
                 </span>
               </div>
 

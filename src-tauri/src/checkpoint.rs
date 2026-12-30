@@ -103,7 +103,8 @@ pub fn checkpoint_path(out_root: &Path) -> PathBuf {
     out_root.join(CHECKPOINT_FILENAME)
 }
 
-/// Removes any leftover `.ts-part-*` temporary staging files from an earlier crash or cancel.
+/// Removes any leftover `.ts-part-*` staging files or `*_exiftool_tmp` temp files
+/// from an earlier crash or hard cancel.
 pub fn sweep_stale_part_files(out_root: &Path) {
     for entry in WalkDir::new(out_root).into_iter().flatten() {
         if !entry.file_type().is_file() {
@@ -111,7 +112,7 @@ pub fn sweep_stale_part_files(out_root: &Path) {
         }
         let path = entry.path();
         if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && name.starts_with(TEMP_PART_PREFIX)
+            && (name.starts_with(TEMP_PART_PREFIX) || name.ends_with("_exiftool_tmp"))
         {
             let _ = fs::remove_file(path);
         }

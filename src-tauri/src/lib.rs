@@ -17,11 +17,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+const MAX_REPORT_JSON_BYTES: usize = 50 * 1024 * 1024; // 50 MB safety cap
+
 #[derive(Default)]
 struct LastExportDirState(Mutex<Option<PathBuf>>);
 
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 async fn scan_takeout(
     path: Option<String>,
     paths: Option<Vec<String>>,
@@ -105,6 +106,23 @@ fn cancel_export(cancel_state: tauri::State<'_, processor::ExportCancelState>) {
     cancel_state.cancel_active();
 }
 
+#[tauri::command]
+fn save_json_report(path: String, content: String) -> Result<(), String> {
+    if content.len() > MAX_REPORT_JSON_BYTES {
+        return Err("Report exceeds maximum allowed size.".into());
+    }
+    let target = Path::new(&path);
+    let is_json = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    if !is_json {
+        return Err("Report file must use a .json extension.".into());
+    }
+    fs::write(target, content).map_err(|e| format!("Failed to save JSON report: {}", e))
+}
+
 fn open_with_os(target: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let mut cmd = {
@@ -181,6 +199,7 @@ pub fn run() {
             check_preflight,
             start_export,
             cancel_export,
+            save_json_report,
             open_folder,
             open_url,
             updater::check_for_update,
