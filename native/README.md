@@ -66,11 +66,11 @@ The port does not currently have:
 
 - macOS or Linux builds
 - the update checker
-- themes
+- a theme switch (it follows the Windows light or dark setting)
 
 ## Building from source
 
-You need Windows x64, Rust stable (1.85 or later, via `rustup`), and Visual Studio with the C++ workload and its Clang tools. Skia is compiled from source for the static C runtime, so the first build takes a long time.
+You need Windows x64, Rust stable (1.95 or later, via `rustup`), and Visual Studio with the C++ workload and its Clang tools. Skia is compiled from source for the static C runtime, so the first build takes a long time.
 
 In PowerShell, from the repository root:
 

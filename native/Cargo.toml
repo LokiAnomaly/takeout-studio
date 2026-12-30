@@ -10,26 +10,26 @@ slint = { version = "=1.19.1", default-features = false, features = ["std", "bac
 tauri = { path = "tauri-stub" }
 sysinfo = "0.40.5"
 include_dir = "0.7"
-rfd = "0.15"
+rfd = "0.18"
 # engine dependencies, matching ../src-tauri
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 jwalk = "0.9.0"
 rayon = "1.12.0"
 blake3 = "1.8.9"
-sha2 = "0.10"
-chrono = "0.4"
+sha2 = "0.11"
+chrono = "0.4.46"
 chrono-tz = "0.10"
-tzf-rs = { version = "2", default-features = false, features = ["bundled"] }
-regex = "1"
-kamadak-exif = "0.5"
-zip = { version = "2", default-features = false, features = ["deflate"] }
-flate2 = "1"
-tar = "0.4"
-infer = "0.16"
+tzf-rs = { version = "2.3", default-features = false, features = ["bundled"] }
+regex = "1.13"
+kamadak-exif = "0.6"
+zip = { version = "8", default-features = false, features = ["deflate"] }
+flate2 = "1.2"
+tar = "0.4.47"
+infer = "0.22"
 
 [target.'cfg(windows)'.dependencies]
-window-vibrancy = "0.6"
+window-vibrancy = "0.9"
 
 [build-dependencies]
 slint-build = "=1.19.1"
