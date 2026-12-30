@@ -141,6 +141,7 @@ impl ReviewDecisions {
 #[serde(rename_all = "camelCase")]
 pub struct CheckpointInfo {
     pub completed_count: u64,
+    pub partial_count: u64,
     pub config_matches: bool,
     pub created_unix: i64,
 }
@@ -188,4 +189,5 @@ pub struct ProcessReport {
     pub resumed_count: u64,
     pub cancelled: bool,
     pub errors: Vec<ProcessErrorItem>,
+    pub warnings: Vec<String>,
 }

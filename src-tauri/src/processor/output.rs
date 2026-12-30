@@ -1,3 +1,4 @@
+use crate::archive;
 use crate::matcher;
 use crate::models::ReviewDecisions;
 use crate::timezone::ResolvedTimestamp;
@@ -37,6 +38,20 @@ fn apply_extension_override(file_name: &str, new_ext: Option<&str>) -> String {
     }
 }
 
+/// Normalizes a destination path key for reservation checks, case-folding on
+/// case-insensitive filesystems (Windows & macOS) so `IMG.jpg` and `img.jpg` never collide.
+pub(crate) fn reservation_key(path: &Path) -> String {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        norm.to_lowercase()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        norm
+    }
+}
+
 pub(crate) fn ensure_parent_dir(
     dest: &Path,
     created_dirs: &Mutex<HashSet<PathBuf>>,
@@ -58,10 +73,11 @@ pub(crate) fn ensure_parent_dir(
     Ok(())
 }
 
-pub(crate) fn reserve_unique_dest(desired: PathBuf, reserved: &Mutex<HashSet<PathBuf>>) -> PathBuf {
+pub(crate) fn reserve_unique_dest(desired: PathBuf, reserved: &Mutex<HashSet<String>>) -> PathBuf {
     let mut guard = reserved.lock().unwrap();
-    if !guard.contains(&desired) && !desired.exists() {
-        guard.insert(desired.clone());
+    let desired_key = reservation_key(&desired);
+    if !guard.contains(&desired_key) && !desired.exists() {
+        guard.insert(desired_key);
         return desired;
     }
 
@@ -79,8 +95,9 @@ pub(crate) fn reserve_unique_dest(desired: PathBuf, reserved: &Mutex<HashSet<Pat
             None => format!("{}_{}", stem, counter),
         };
         let candidate = parent.join(candidate_name);
-        if !guard.contains(&candidate) && !candidate.exists() {
-            guard.insert(candidate.clone());
+        let key = reservation_key(&candidate);
+        if !guard.contains(&key) && !candidate.exists() {
+            guard.insert(key);
             return candidate;
         }
         counter += 1;
@@ -159,7 +176,7 @@ pub fn create_album_hardlink(
     if fs::hard_link(primary_dest, album_dest).is_ok() {
         return Ok(AlbumLinkMethod::Hardlink);
     }
-    fs::copy(primary_dest, album_dest)?;
+    archive::atomic_copy_file(primary_dest, album_dest)?;
     Ok(AlbumLinkMethod::CopyFallback)
 }
 
@@ -169,10 +186,11 @@ pub(crate) fn materialize_album_links(
     links: &[AlbumLink],
     out_root: &Path,
     decisions: &ReviewDecisions,
-    reserved: &Mutex<HashSet<PathBuf>>,
+    reserved: &Mutex<HashSet<String>>,
     created_dirs: &Mutex<HashSet<PathBuf>>,
     hardlinks_created: &AtomicU64,
     album_copies_fallback: &AtomicU64,
+    is_retry: bool,
 ) -> AlbumLinkOutcome {
     if links.is_empty() {
         return AlbumLinkOutcome {
@@ -184,6 +202,7 @@ pub(crate) fn materialize_album_links(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
+    let primary_size = fs::metadata(primary_dest).map(|m| m.len()).ok();
 
     let mut total_created = 0u64;
     let mut failed = Vec::new();
@@ -199,6 +218,17 @@ pub(crate) fn materialize_album_links(
                 .join(&link.album_name)
                 .join(final_file_name)
         };
+
+        // On an in-place retry, if this exact album link already exists with the primary's size, keep it
+        if is_retry
+            && let Some(expected_sz) = primary_size
+            && let Ok(meta) = fs::metadata(&desired)
+            && meta.is_file()
+            && meta.len() == expected_sz
+        {
+            total_created += 1;
+            continue;
+        }
 
         let album_dest = reserve_unique_dest(desired, reserved);
         if let Err(err) = ensure_parent_dir(&album_dest, created_dirs) {

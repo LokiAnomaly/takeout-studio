@@ -32,6 +32,7 @@ export interface ReviewDecisions {
 export type ExportDecisionsPayload = Omit<ReviewDecisions, "approved">;
 
 export interface CheckpointInfo {
+  partialCount?: number;
   completedCount: number;
   configMatches: boolean;
   createdUnix: number;
@@ -63,6 +64,7 @@ export interface ProcessErrorItem {
 }
 
 export interface ProcessReport {
+  warnings?: string[];
   resumedCount?: number;
   outputPath: string;
   exportedCount: number;

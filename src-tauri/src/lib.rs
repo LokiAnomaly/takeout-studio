@@ -13,8 +13,15 @@ mod updater;
 mod tests;
 
 use models::{PreflightInfo, ProcessReport, ReviewDecisions, ScanSummary};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct LastExportDirState(Mutex<Option<PathBuf>>);
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn scan_takeout(
     path: Option<String>,
     paths: Option<Vec<String>>,
@@ -49,9 +56,11 @@ async fn check_preflight(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn start_export(
     app: tauri::AppHandle,
     cancel_state: tauri::State<'_, processor::ExportCancelState>,
+    last_export_dir: tauri::State<'_, LastExportDirState>,
     source_path: Option<String>,
     source_paths: Option<Vec<String>>,
     output_path: String,
@@ -68,8 +77,9 @@ async fn start_export(
 
     let should_resume = resume.unwrap_or(false);
     let (cancel_token, session_guard) = cancel_state.begin_session()?;
+    let out_for_state = output_path.clone();
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let _guard = session_guard;
         processor::run_export_sources(
             &app,
@@ -81,7 +91,13 @@ async fn start_export(
         )
     })
     .await
-    .map_err(|e| format!("Export task failed: {}", e))?
+    .map_err(|e| format!("Export task failed: {}", e))??;
+
+    if let Ok(mut guard) = last_export_dir.0.lock() {
+        *guard = Some(PathBuf::from(out_for_state));
+    }
+
+    Ok(result)
 }
 
 #[tauri::command]
@@ -117,8 +133,32 @@ fn open_with_os(target: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_folder(path: String) -> Result<(), String> {
-    open_with_os(&path)
+fn open_folder(
+    path: String,
+    last_export_dir: tauri::State<'_, LastExportDirState>,
+) -> Result<(), String> {
+    let target = Path::new(&path);
+    if !target.is_dir() {
+        return Err("Target path is not an existing directory.".into());
+    }
+
+    let allowed = last_export_dir
+        .0
+        .lock()
+        .map_err(|_| "Export folder state lock poisoned.".to_string())?
+        .clone()
+        .ok_or_else(|| "No export folder has been created in this session.".to_string())?;
+
+    let canon_target =
+        fs::canonicalize(target).map_err(|e| format!("Cannot resolve folder path: {}", e))?;
+    let canon_allowed = fs::canonicalize(&allowed)
+        .map_err(|e| format!("Cannot resolve export folder path: {}", e))?;
+
+    if canon_target != canon_allowed {
+        return Err("Only the active export destination folder can be opened.".into());
+    }
+
+    open_with_os(&canon_target.to_string_lossy())
 }
 
 #[tauri::command]
@@ -134,6 +174,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(updater::VerifiedUpdateState::default())
         .manage(processor::ExportCancelState::default())
+        .manage(LastExportDirState::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             scan_takeout,

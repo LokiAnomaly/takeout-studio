@@ -21,7 +21,7 @@ pub use paths::validate_source_dest_overlap;
 pub(crate) use paths::apply_os_file_times;
 
 use crate::archive::{self, ArchiveEntry, EntrySource, ZipCache};
-use crate::checkpoint::{self, CheckpointWriter, OutputDirLock};
+use crate::checkpoint::{self, CheckpointWriter, DoneEntry, OutputDirLock};
 use crate::dates;
 use crate::dedup;
 use crate::matcher::{self, DetailedMatch};
@@ -33,7 +33,7 @@ use exiftool::MetadataWriteOutcome;
 use flate2::read::GzDecoder;
 use metadata::{ParsedMetadata, parse_sidecar_raw};
 use output::{
-    AlbumLink, compute_desired_dest, ensure_parent_dir, materialize_album_links,
+    AlbumLink, compute_desired_dest, ensure_parent_dir, materialize_album_links, reservation_key,
     reserve_unique_dest,
 };
 use progress::{PER_FILE_WORK_OVERHEAD, ProgressCtx};
@@ -70,7 +70,7 @@ pub fn check_preflight(
 
     let overlap_error = paths::validate_source_dest_overlap(source_paths, output_path).err();
     let checkpoint = if overlap_error.is_none() {
-        checkpoint::inspect_checkpoint(target, decisions)
+        checkpoint::inspect_checkpoint(target, source_paths, decisions)
     } else {
         None
     };
@@ -83,12 +83,21 @@ pub fn check_preflight(
     }
 }
 
+#[derive(Clone)]
+struct RetryState {
+    existing_dest: PathBuf,
+    metadata_done: bool,
+    metadata_written: bool,
+    album_links_done: bool,
+}
+
 struct ExportJob {
     entry: ArchiveEntry,
     file_name: String,
     checkpoint_key: String,
     metadata: Option<ParsedMetadata>,
     album_links: Vec<AlbumLink>,
+    retry_state: Option<RetryState>,
 }
 
 fn resolve_dest_timestamp(job: &ExportJob, header: &[u8]) -> (bool, Option<ResolvedTimestamp>) {
@@ -112,18 +121,27 @@ fn resolve_dest_timestamp(job: &ExportJob, header: &[u8]) -> (bool, Option<Resol
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_checkpoint_entry(
+fn record_checkpoint_state(
     cw: &CheckpointWriter,
     key: &str,
     out_root: &Path,
     dest: &Path,
+    metadata_done: bool,
     metadata_written: bool,
+    album_links_done: bool,
     hardlinks: u64,
     ckpt_err_logged: &AtomicBool,
     errors: &Mutex<Vec<ProcessErrorItem>>,
 ) {
-    if let Err(e) = cw.record(key, out_root, dest, metadata_written, hardlinks)
-        && !ckpt_err_logged.swap(true, Ordering::SeqCst)
+    if let Err(e) = cw.record_state(
+        key,
+        out_root,
+        dest,
+        metadata_done,
+        metadata_written,
+        album_links_done,
+        hardlinks,
+    ) && !ckpt_err_logged.swap(true, Ordering::SeqCst)
     {
         errors.lock().unwrap().push(ProcessErrorItem {
             file: checkpoint::CHECKPOINT_FILENAME.into(),
@@ -136,11 +154,13 @@ fn record_checkpoint_entry(
 fn finalize_job_outputs(
     job: &ExportJob,
     dest: &Path,
-    metadata_ok: bool,
+    metadata_done: bool,
     wrote_meta: bool,
+    already_linked: bool,
+    is_retry: bool,
     out_root: &Path,
     decisions: &ReviewDecisions,
-    reserved: &Mutex<HashSet<PathBuf>>,
+    reserved: &Mutex<HashSet<String>>,
     created_dirs: &Mutex<HashSet<PathBuf>>,
     hardlinks_created: &AtomicU64,
     album_copies_fallback: &AtomicU64,
@@ -148,40 +168,47 @@ fn finalize_job_outputs(
     ckpt_err_logged: &AtomicBool,
     errors: &Mutex<Vec<ProcessErrorItem>>,
 ) {
-    let link_outcome = materialize_album_links(
-        dest,
-        &job.album_links,
-        out_root,
-        decisions,
-        reserved,
-        created_dirs,
-        hardlinks_created,
-        album_copies_fallback,
-    );
-
-    let links_ok = link_outcome.failed.is_empty();
-    if !links_ok {
-        let mut err_guard = errors.lock().unwrap();
-        for (failed_dest, reason) in link_outcome.failed {
-            err_guard.push(ProcessErrorItem {
-                file: failed_dest.to_string_lossy().into_owned(),
-                reason,
-            });
-        }
-    }
-
-    if metadata_ok && links_ok {
-        record_checkpoint_entry(
-            ckpt,
-            &job.checkpoint_key,
-            out_root,
+    let (links_ok, total_created) = if already_linked {
+        (true, job.album_links.len() as u64)
+    } else {
+        let link_outcome = materialize_album_links(
             dest,
-            wrote_meta,
-            link_outcome.total_created,
-            ckpt_err_logged,
-            errors,
+            &job.album_links,
+            out_root,
+            decisions,
+            reserved,
+            created_dirs,
+            hardlinks_created,
+            album_copies_fallback,
+            is_retry,
         );
-    }
+        let ok = link_outcome.failed.is_empty();
+        if !ok {
+            let mut err_guard = errors.lock().unwrap();
+            for (failed_dest, reason) in link_outcome.failed {
+                err_guard.push(ProcessErrorItem {
+                    file: failed_dest.to_string_lossy().into_owned(),
+                    reason,
+                });
+            }
+        }
+        (ok, link_outcome.total_created)
+    };
+
+    // Always record the destination file state (partial or complete) so retries reuse
+    // `dest` in place instead of creating `_1` duplicates.
+    record_checkpoint_state(
+        ckpt,
+        &job.checkpoint_key,
+        out_root,
+        dest,
+        metadata_done,
+        wrote_meta,
+        links_ok,
+        total_created,
+        ckpt_err_logged,
+        errors,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -191,36 +218,54 @@ fn apply_in_place_metadata(
     effective_ts: Option<&ResolvedTimestamp>,
     exif_worker: &mut Option<exiftool::ExifWorker>,
     decisions: &ReviewDecisions,
+    cancel: &CancelToken,
     meta_ref: &AtomicU64,
     errors: &Mutex<Vec<ProcessErrorItem>>,
 ) -> (bool, bool) {
     match (&job.metadata, exif_worker.as_mut()) {
-        (Some(meta), Some(worker)) => match worker.write_metadata_in_place(dest, meta, decisions) {
-            MetadataWriteOutcome::Written => {
-                #[cfg(target_os = "macos")]
-                if let Some(t) = effective_ts {
-                    paths::apply_os_file_times(dest, t);
-                }
-                meta_ref.fetch_add(1, Ordering::Relaxed);
-                (true, true)
+        (Some(meta), Some(worker)) => {
+            // Protect embedded dates in videos or >64 KB photo headers from fallback-only overwrites
+            if meta.fallback_only && worker.has_embedded_date(dest, cancel) {
+                return (true, false);
             }
-            MetadataWriteOutcome::AlreadyCorrect => {
-                if let Some(t) = effective_ts {
-                    paths::apply_os_file_times(dest, t);
+            match worker.write_metadata_in_place(dest, meta, decisions, cancel) {
+                MetadataWriteOutcome::Written => {
+                    #[cfg(target_os = "macos")]
+                    if let Some(t) = effective_ts {
+                        paths::apply_os_file_times(dest, t);
+                    }
+                    meta_ref.fetch_add(1, Ordering::Relaxed);
+                    (true, true)
                 }
-                (true, false)
-            }
-            MetadataWriteOutcome::Failed(reason) => {
-                if let Some(t) = effective_ts {
-                    paths::apply_os_file_times(dest, t);
+                MetadataWriteOutcome::AlreadyCorrect => {
+                    if let Some(t) = effective_ts {
+                        paths::apply_os_file_times(dest, t);
+                    }
+                    (true, false)
                 }
-                errors.lock().unwrap().push(ProcessErrorItem {
-                    file: job.file_name.clone(),
-                    reason,
-                });
-                (false, false)
+                MetadataWriteOutcome::Failed(reason) => {
+                    if let Some(t) = effective_ts {
+                        paths::apply_os_file_times(dest, t);
+                    }
+                    errors.lock().unwrap().push(ProcessErrorItem {
+                        file: job.file_name.clone(),
+                        reason,
+                    });
+                    (false, false)
+                }
             }
-        },
+        }
+        (Some(meta), None) if meta.has_writable_fields(decisions) => {
+            if let Some(t) = effective_ts {
+                paths::apply_os_file_times(dest, t);
+            }
+            errors.lock().unwrap().push(ProcessErrorItem {
+                file: job.file_name.clone(),
+                reason: "ExifTool is not available; file was copied without writing metadata"
+                    .into(),
+            });
+            (false, false)
+        }
         _ => {
             if let Some(t) = effective_ts {
                 paths::apply_os_file_times(dest, t);
@@ -269,6 +314,9 @@ pub fn run_export_with_sink(
     // Exclusive cross-process lock on the destination folder
     let _dir_lock = OutputDirLock::acquire(out_root)?;
 
+    // Sweep any stale `.ts-part-*` files left behind by an earlier crash or hard cancel
+    checkpoint::sweep_stale_part_files(out_root);
+
     sink.emit(ProcessProgress {
         current: 0,
         total: 1,
@@ -287,8 +335,8 @@ pub fn run_export_with_sink(
         eta_seconds: None,
     });
 
-    // Enforce backend checkpoint configuration hash when resuming; otherwise clear stale checkpoint
-    let config_hash = checkpoint::compute_config_hash(decisions);
+    // Enforce backend checkpoint configuration hash (including source paths) when resuming
+    let config_hash = checkpoint::compute_config_hash(decisions, source_paths);
     let seed_entries = if resume {
         match checkpoint::load_valid_checkpoint(out_root) {
             Some(loaded) if !loaded.config_hash.is_empty() && loaded.config_hash == config_hash => {
@@ -296,7 +344,7 @@ pub fn run_export_with_sink(
             }
             Some(_) => {
                 return Err(
-                    "Checkpoint configuration does not match current export settings. Start fresh or restore the previous settings."
+                    "Checkpoint configuration does not match current export settings or sources. Start fresh or restore the previous settings."
                         .into(),
                 );
             }
@@ -307,29 +355,46 @@ pub fn run_export_with_sink(
         Vec::new()
     };
 
-    let resumed_keys: HashSet<String> = seed_entries.iter().map(|e| e.key.clone()).collect();
-    let initial_reserved: HashSet<PathBuf> = seed_entries
-        .iter()
-        .map(|e| out_root.join(&e.dest_rel))
-        .collect();
+    let mut fully_resumed_keys: HashSet<String> = HashSet::new();
+    let mut partial_by_key: HashMap<String, DoneEntry> = HashMap::new();
+    let mut initial_reserved: HashSet<String> = HashSet::new();
+
+    for entry in &seed_entries {
+        initial_reserved.insert(reservation_key(&out_root.join(&entry.dest_rel)));
+        if entry.is_fully_complete() {
+            fully_resumed_keys.insert(entry.key.clone());
+        } else {
+            partial_by_key.insert(entry.key.clone(), entry.clone());
+        }
+    }
 
     let use_hardlinks = decisions.album_mode == "hardlink";
     let need_dedup_groups = decisions.duplicate_rule == "keep_first" || use_hardlinks;
 
-    // 1. Collect entries (and single-pass hash/JSON preload for `.tgz` archives)
+    // 1. Collect entries & surface any scan warnings into the final export report
     let collected = archive::collect_sources(source_paths, false, need_dedup_groups)?;
     let preloaded_jsons = collected.preloaded_jsons;
+    let warnings = Arc::new(Mutex::new(
+        collected
+            .scan_warnings
+            .into_iter()
+            .map(|w| format!("{} — {}", w.entry.unwrap_or(w.source), w.reason))
+            .collect::<Vec<String>>(),
+    ));
 
-    let mut media_entries: Vec<ArchiveEntry> = Vec::new();
+    let mut all_media: Vec<ArchiveEntry> = Vec::new();
     let mut json_logical_set: HashSet<PathBuf> = HashSet::new();
-    let mut json_lookup: HashMap<PathBuf, ArchiveEntry> = HashMap::new();
+    let mut json_lookup: HashMap<PathBuf, Vec<(usize, ArchiveEntry)>> = HashMap::new();
 
     for entry in collected.entries {
         if archive::is_media_path(&entry.logical_path) {
-            media_entries.push(entry);
+            all_media.push(entry);
         } else if archive::is_json_path(&entry.logical_path) {
             json_logical_set.insert(entry.logical_path.clone());
-            json_lookup.insert(entry.logical_path.clone(), entry);
+            json_lookup
+                .entry(entry.logical_path.clone())
+                .or_default()
+                .push((entry.source_id, entry));
         }
     }
 
@@ -337,14 +402,44 @@ pub fn run_export_with_sink(
     let skipped_count = Arc::new(AtomicU64::new(0));
     let resumed_count = Arc::new(AtomicU64::new(0));
 
-    // 2. Deduplication + canonical timeline selection for hardlink albums
+    // 2. Apply ALL skip rules BEFORE deduplication (fixes C1 so dedup can never pick a doomed copy)
+    let mut eligible_media: Vec<ArchiveEntry> = Vec::with_capacity(all_media.len());
+    let mut eligible_matches: Vec<DetailedMatch> = Vec::with_capacity(all_media.len());
+
+    for entry in all_media {
+        if entry.size == 0 && decisions.skip_corrupted {
+            skipped_count.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        if decisions.skip_trash && matcher::is_in_trash_folder(&entry.logical_path) {
+            skipped_count.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        if decisions.album_mode == "skip_albums" && album_folder_name(&entry.logical_path).is_some()
+        {
+            skipped_count.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        let detailed =
+            matcher::match_sidecar_detailed(&entry.logical_path, &json_logical_set, &dir_index);
+        if matches!(detailed, DetailedMatch::Missing) && decisions.missing_date_rule == "skip" {
+            skipped_count.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        eligible_media.push(entry);
+        eligible_matches.push(detailed);
+    }
+
+    // 3. Deduplication + album-preserving survivor selection (fixes C1 & H1)
     let mut skip_indices: HashSet<usize> = HashSet::new();
     let mut links_by_primary: HashMap<usize, Vec<AlbumLink>> = HashMap::new();
 
-    if need_dedup_groups {
+    if need_dedup_groups && !eligible_media.is_empty() {
         sink.emit(ProcessProgress {
             current: 0,
-            total: media_entries.len().max(1) as u64,
+            total: eligible_media.len().max(1) as u64,
             bytes_processed: 0,
             total_bytes: 0,
             percent: 0.0,
@@ -355,44 +450,71 @@ pub fn run_export_with_sink(
             eta_seconds: None,
         });
 
-        let groups = dedup::find_duplicate_groups(&media_entries);
-        for group in groups {
-            let eligible: Vec<usize> = group
-                .into_iter()
-                .filter(|&i| {
-                    let e = &media_entries[i];
-                    !(e.size == 0 && decisions.skip_corrupted)
-                        && !(decisions.skip_trash && matcher::is_in_trash_folder(&e.logical_path))
-                })
-                .collect();
+        let dedupe_within_folder_only = !use_hardlinks
+            && (decisions.album_mode == "keep_separate" || decisions.output_mode == "preserve");
 
-            if eligible.is_empty() {
+        let pick_best_survivor = |indices: &[usize], prefer_non_album: bool| -> usize {
+            *indices
+                .iter()
+                .max_by_key(|&&i| {
+                    let non_album = usize::from(
+                        prefer_non_album
+                            && album_folder_name(&eligible_media[i].logical_path).is_none(),
+                    );
+                    let has_match = match &eligible_matches[i] {
+                        DetailedMatch::Matched(_) => 2usize,
+                        DetailedMatch::Ambiguous(_) => 1usize,
+                        DetailedMatch::Missing => 0usize,
+                    };
+                    (non_album, has_match)
+                })
+                .unwrap_or(&indices[0])
+        };
+
+        let groups = dedup::find_duplicate_groups(&eligible_media);
+        for group in groups {
+            if group.len() < 2 {
                 continue;
             }
 
-            let primary_idx = if use_hardlinks {
-                eligible
-                    .iter()
-                    .copied()
-                    .find(|&i| album_folder_name(&media_entries[i].logical_path).is_none())
-                    .unwrap_or(eligible[0])
-            } else {
-                eligible[0]
-            };
+            if dedupe_within_folder_only {
+                let mut by_folder: HashMap<Option<PathBuf>, Vec<usize>> = HashMap::new();
+                for idx in group {
+                    let parent = eligible_media[idx]
+                        .logical_path
+                        .parent()
+                        .map(|p| p.to_path_buf());
+                    by_folder.entry(parent).or_default().push(idx);
+                }
+                for folder_group in by_folder.into_values() {
+                    if folder_group.len() < 2 {
+                        continue;
+                    }
+                    let survivor = pick_best_survivor(&folder_group, false);
+                    for idx in folder_group {
+                        if idx != survivor {
+                            skip_indices.insert(idx);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let primary_idx = pick_best_survivor(&group, use_hardlinks);
 
             let mut seen_albums: HashSet<String> = HashSet::new();
             if use_hardlinks
-                && let Some(a) = album_folder_name(&media_entries[primary_idx].logical_path)
+                && let Some(a) = album_folder_name(&eligible_media[primary_idx].logical_path)
             {
                 seen_albums.insert(a);
             }
 
-            for idx in eligible {
+            for idx in group {
                 if idx == primary_idx {
                     continue;
                 }
                 if use_hardlinks
-                    && let Some(album_name) = album_folder_name(&media_entries[idx].logical_path)
+                    && let Some(album_name) = album_folder_name(&eligible_media[idx].logical_path)
                 {
                     if seen_albums.insert(album_name.clone()) {
                         links_by_primary
@@ -400,7 +522,7 @@ pub fn run_export_with_sink(
                             .or_default()
                             .push(AlbumLink {
                                 album_name,
-                                logical_path: media_entries[idx].logical_path.clone(),
+                                logical_path: eligible_media[idx].logical_path.clone(),
                             });
                     }
                     skip_indices.insert(idx);
@@ -413,10 +535,10 @@ pub fn run_export_with_sink(
         }
     }
 
-    // 3. Parallel job preparation & JSON sidecar parsing (skipping resumed entries)
+    // 4. Parallel job preparation & source-aware JSON sidecar parsing
     sink.emit(ProcessProgress {
         current: 0,
-        total: media_entries.len().max(1) as u64,
+        total: eligible_media.len().max(1) as u64,
         bytes_processed: 0,
         total_bytes: 0,
         percent: 0.0,
@@ -427,28 +549,13 @@ pub fn run_export_with_sink(
         eta_seconds: None,
     });
 
-    let jobs: Vec<ExportJob> = media_entries
+    let warnings_prep = Arc::clone(&warnings);
+    let jobs: Vec<ExportJob> = eligible_media
         .into_par_iter()
+        .zip(eligible_matches.into_par_iter())
         .enumerate()
-        .map_init(ZipCache::new, |prep_cache, (idx, entry)| {
+        .map_init(ZipCache::new, |prep_cache, (idx, (entry, detailed))| {
             if cancel.is_cancelled() {
-                return None;
-            }
-
-            if entry.size == 0 && decisions.skip_corrupted {
-                skipped_count.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
-
-            if decisions.skip_trash && matcher::is_in_trash_folder(&entry.logical_path) {
-                skipped_count.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
-
-            if decisions.album_mode == "skip_albums"
-                && album_folder_name(&entry.logical_path).is_some()
-            {
-                skipped_count.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
 
@@ -457,11 +564,19 @@ pub fn run_export_with_sink(
                 return None;
             }
 
-            let ckpt_key = checkpoint::entry_key(&entry.logical_path, entry.size);
-            if resumed_keys.contains(&ckpt_key) {
+            let ckpt_key =
+                checkpoint::entry_key(&entry.unique_source_tag(), &entry.logical_path, entry.size);
+            if fully_resumed_keys.contains(&ckpt_key) {
                 resumed_count.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
+
+            let retry_state = partial_by_key.get(&ckpt_key).map(|prev| RetryState {
+                existing_dest: out_root.join(&prev.dest_rel),
+                metadata_done: prev.metadata_done,
+                metadata_written: prev.metadata_written,
+                album_links_done: prev.album_links_done,
+            });
 
             let file_name = entry
                 .logical_path
@@ -483,24 +598,54 @@ pub fn run_export_with_sink(
                 });
             }
 
-            let read_json = |jl: &PathBuf, cache: &mut ZipCache| -> Option<String> {
-                preloaded_jsons.get(jl).cloned().or_else(|| {
-                    json_lookup
-                        .get(jl)
-                        .and_then(|je| je.read_to_string(cache).ok())
-                })
-            };
+            let read_json =
+                |jl: &PathBuf, source_id: usize, cache: &mut ZipCache| -> Option<String> {
+                    if let Some(raw) = preloaded_jsons.get(&(source_id, jl.clone())) {
+                        return Some(raw.clone());
+                    }
+                    if let Some((_, raw)) = preloaded_jsons.iter().find(|((_, p), _)| p == jl) {
+                        return Some(raw.clone());
+                    }
+                    let cands = json_lookup.get(jl)?;
+                    let chosen = cands
+                        .iter()
+                        .find(|(sid, _)| *sid == source_id)
+                        .or_else(|| cands.first())?;
+                    match chosen.1.read_to_string(cache) {
+                        Ok(s) => Some(s),
+                        Err(err) => {
+                            warnings_prep.lock().unwrap().push(format!(
+                                "{} — Could not read JSON sidecar: {}",
+                                file_name, err
+                            ));
+                            None
+                        }
+                    }
+                };
 
-            let detailed =
-                matcher::match_sidecar_detailed(&entry.logical_path, &json_logical_set, &dir_index);
             let metadata: Option<ParsedMetadata> = match detailed {
-                DetailedMatch::Matched(json_logical) => read_json(&json_logical, prep_cache)
-                    .and_then(|raw| parse_sidecar_raw(&raw, &entry.logical_path, decisions)),
+                DetailedMatch::Matched(json_logical) => {
+                    match read_json(&json_logical, entry.source_id, prep_cache) {
+                        Some(raw) => {
+                            match parse_sidecar_raw(&raw, &entry.logical_path, decisions) {
+                                Some(parsed) => Some(parsed),
+                                None => {
+                                    warnings_prep.lock().unwrap().push(format!(
+                                        "{} — Malformed JSON sidecar could not be parsed",
+                                        file_name
+                                    ));
+                                    None
+                                }
+                            }
+                        }
+                        None => None,
+                    }
+                }
                 DetailedMatch::Ambiguous(candidates) => {
                     if decisions.ambiguous_rule == "use_first_match" {
                         candidates
                             .first()
-                            .and_then(|jl| read_json(jl, prep_cache))
+                            .and_then(|jl| read_json(jl, entry.source_id, prep_cache))
                             .and_then(|raw| parse_sidecar_raw(&raw, &entry.logical_path, decisions))
                     } else {
                         None
@@ -508,10 +653,6 @@ pub fn run_export_with_sink(
                 }
                 DetailedMatch::Missing => {
                     match decisions.missing_date_rule.as_str() {
-                        "skip" => {
-                            skipped_count.fetch_add(1, Ordering::Relaxed);
-                            return None;
-                        }
                         "parse_filename" => dates::parse_date_from_filename(&entry.logical_path)
                             .map(|dt| ParsedMetadata {
                                 timestamp: Some(timezone::resolve_local_filename_timestamp(dt)),
@@ -541,6 +682,7 @@ pub fn run_export_with_sink(
                 checkpoint_key: ckpt_key,
                 metadata,
                 album_links,
+                retry_state,
             })
         })
         .flatten()
@@ -557,6 +699,7 @@ pub fn run_export_with_sink(
             resumed_count: resumed_count.load(Ordering::Relaxed),
             cancelled: true,
             errors: Vec::new(),
+            warnings: warnings.lock().unwrap().clone(),
         });
     }
 
@@ -573,6 +716,7 @@ pub fn run_export_with_sink(
             resumed_count: resumed_count.load(Ordering::Relaxed),
             cancelled: false,
             errors: Vec::new(),
+            warnings: warnings.lock().unwrap().clone(),
         });
     }
 
@@ -592,6 +736,11 @@ pub fn run_export_with_sink(
     let mut tgz_plans: HashMap<PathBuf, HashMap<usize, usize>> = HashMap::new();
 
     for (job_idx, job) in jobs.iter().enumerate() {
+        // In-place retries already have their extracted file on disk — skip TGZ re-extraction
+        if job.retry_state.is_some() {
+            disk_zip_indices.push(job_idx);
+            continue;
+        }
         match &job.entry.source {
             EntrySource::Tgz {
                 tgz_path,
@@ -729,8 +878,15 @@ pub fn run_export_with_sink(
                 let reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
                 let gz = GzDecoder::new(reader);
                 let mut archive = TarArchive::new(gz);
-                let Ok(entries) = archive.entries() else {
-                    return;
+                let entries = match archive.entries() {
+                    Ok(e) => e,
+                    Err(e) => {
+                        errors_ref.lock().unwrap().push(ProcessErrorItem {
+                            file: tgz_path.to_string_lossy().into_owned(),
+                            reason: format!("Cannot read TGZ entries: {}", e),
+                        });
+                        return;
+                    }
                 };
 
                 let mut remaining = plan.len();
@@ -738,8 +894,15 @@ pub fn run_export_with_sink(
                     if cancel_ref.is_cancelled() || remaining == 0 {
                         break;
                     }
-                    let Ok(mut tar_entry) = entry_res else {
-                        continue;
+                    let mut tar_entry = match entry_res {
+                        Ok(e) => e,
+                        Err(err) => {
+                            errors_ref.lock().unwrap().push(ProcessErrorItem {
+                                file: tgz_path.to_string_lossy().into_owned(),
+                                reason: format!("Corrupted TGZ entry #{}: {}", entry_index, err),
+                            });
+                            break;
+                        }
                     };
                     let Some(&job_idx) = plan.get(&entry_index) else {
                         continue;
@@ -793,6 +956,20 @@ pub fn run_export_with_sink(
                                     .unwrap_or(false);
 
                             if needs_exif && !smart_skip {
+                                // Record partial checkpoint before queueing so a cancel never
+                                // leaves an unrecorded file on disk
+                                record_checkpoint_state(
+                                    &ckpt_ref,
+                                    &job.checkpoint_key,
+                                    out_ref,
+                                    &dest,
+                                    false,
+                                    false,
+                                    job.album_links.is_empty(),
+                                    0,
+                                    &ckpt_err_ref,
+                                    &errors_ref,
+                                );
                                 if !queue_ref.push(TgzPostTask {
                                     job_idx,
                                     dest,
@@ -812,6 +989,8 @@ pub fn run_export_with_sink(
                                     &dest,
                                     true,
                                     smart_skip,
+                                    false,
+                                    false,
                                     out_ref,
                                     dec_ref,
                                     &reserved_ref,
@@ -845,10 +1024,22 @@ pub fn run_export_with_sink(
                         }
                     }
                 }
+
+                // Surface truncated TGZ archives that ended before all planned entries were seen
+                if remaining > 0 && !cancel_ref.is_cancelled() {
+                    errors_ref.lock().unwrap().push(ProcessErrorItem {
+                        file: tgz_path.to_string_lossy().into_owned(),
+                        reason: format!(
+                            "TGZ archive ended early ({} planned {} could not be extracted)",
+                            remaining,
+                            if remaining == 1 { "file" } else { "files" }
+                        ),
+                    });
+                }
             });
         }
 
-        // ExifWorker pool for Disk/ZIP jobs + extracted TGZ metadata writes
+        // ExifWorker pool for Disk/ZIP jobs, in-place retries, and extracted TGZ metadata writes
         for _ in 0..worker_count {
             let jobs_ref = Arc::clone(&jobs_arc);
             let dz_ref = Arc::clone(&dz_arc);
@@ -902,6 +1093,7 @@ pub fn run_export_with_sink(
                             ts,
                             &mut exif_worker,
                             dec_ref,
+                            &cancel_ref,
                             &meta_ref,
                             &errors_ref,
                         );
@@ -911,6 +1103,8 @@ pub fn run_export_with_sink(
                             &task.dest,
                             metadata_ok,
                             wrote_meta,
+                            false,
+                            false,
                             out_ref,
                             dec_ref,
                             &reserved_ref,
@@ -929,15 +1123,77 @@ pub fn run_export_with_sink(
                     if dz_pos < dz_ref.len() {
                         let job = &jobs_ref[dz_ref[dz_pos]];
 
+                        // In-place retry for partially completed jobs (fixes H3: zero `_1` duplicates)
+                        if let Some(ref retry) = job.retry_state {
+                            let dest = &retry.existing_dest;
+                            let mut metadata_ok = retry.metadata_done;
+                            let mut wrote_meta = retry.metadata_written;
+
+                            if !retry.metadata_done {
+                                let ts = job.metadata.as_ref().and_then(|m| m.timestamp.as_ref());
+                                let needs_exif = job
+                                    .metadata
+                                    .as_ref()
+                                    .map(|m| m.has_writable_fields(dec_ref))
+                                    .unwrap_or(false);
+                                if needs_exif {
+                                    let (ok, wrote) = apply_in_place_metadata(
+                                        job,
+                                        dest,
+                                        ts,
+                                        &mut exif_worker,
+                                        dec_ref,
+                                        &cancel_ref,
+                                        &meta_ref,
+                                        &errors_ref,
+                                    );
+                                    metadata_ok = ok;
+                                    wrote_meta = wrote;
+                                } else {
+                                    metadata_ok = true;
+                                }
+                            }
+
+                            finalize_job_outputs(
+                                job,
+                                dest,
+                                metadata_ok,
+                                wrote_meta,
+                                retry.album_links_done,
+                                true,
+                                out_ref,
+                                dec_ref,
+                                &reserved_ref,
+                                &created_dirs_ref,
+                                &hardlinks_ref,
+                                &copies_ref,
+                                &ckpt_ref,
+                                &ckpt_err_ref,
+                                &errors_ref,
+                            );
+                            progress.record(job.entry.size, &job.file_name);
+                            continue;
+                        }
+
                         match &job.entry.source {
                             EntrySource::Disk(src_path) => {
-                                match job
-                                    .entry
-                                    .read_prefix(EXIF_HEADER_READ_BYTES, &mut zip_cache)
+                                match job.entry.read_prefix(EXIF_HEADER_READ_BYTES, &mut zip_cache)
                                 {
                                     Ok(header) if !header.is_empty() => {
-                                        let (preserve_exif, effective_ts) =
+                                        let (mut preserve_exif, effective_ts) =
                                             resolve_dest_timestamp(job, &header);
+                                        // Protect videos and >64 KB photo EXIF from fallback-only overwrites
+                                        if !preserve_exif
+                                            && job
+                                                .metadata
+                                                .as_ref()
+                                                .is_some_and(|m| m.fallback_only)
+                                            && let Some(worker) = exif_worker.as_mut()
+                                            && worker.has_embedded_date(src_path, &cancel_ref)
+                                        {
+                                            preserve_exif = true;
+                                        }
+
                                         let ext_override = if dec_ref.fix_wrong_extensions {
                                             archive::detect_wrong_extension(
                                                 &job.entry.logical_path,
@@ -973,7 +1229,9 @@ pub fn run_export_with_sink(
                                                     .metadata
                                                     .as_ref()
                                                     .map(|m| {
-                                                        m.can_skip_exiftool(&dest, &header, dec_ref)
+                                                        m.can_skip_exiftool(
+                                                            &dest, &header, dec_ref,
+                                                        )
                                                     })
                                                     .unwrap_or(false);
 
@@ -988,7 +1246,11 @@ pub fn run_export_with_sink(
                                                     (&job.metadata, exif_worker.as_mut())
                                             {
                                                 match worker.write_metadata_to_output(
-                                                    src_path, &dest, meta, dec_ref,
+                                                    src_path,
+                                                    &dest,
+                                                    meta,
+                                                    dec_ref,
+                                                    &cancel_ref,
                                                 ) {
                                                     MetadataWriteOutcome::Written => {
                                                         #[cfg(target_os = "macos")]
@@ -1027,6 +1289,8 @@ pub fn run_export_with_sink(
                                                     &dest,
                                                     metadata_ok,
                                                     wrote_meta,
+                                                    false,
+                                                    false,
                                                     out_ref,
                                                     dec_ref,
                                                     &reserved_ref,
@@ -1037,7 +1301,9 @@ pub fn run_export_with_sink(
                                                     &ckpt_err_ref,
                                                     &errors_ref,
                                                 );
-                                            } else if let Err(e) = fs::copy(src_path, &dest) {
+                                            } else if let Err(e) =
+                                                archive::atomic_copy_file(src_path, &dest)
+                                            {
                                                 errors_ref.lock().unwrap().push(ProcessErrorItem {
                                                     file: job.file_name.clone(),
                                                     reason: format!("Export failed: {}", e),
@@ -1058,11 +1324,26 @@ pub fn run_export_with_sink(
                                                         effective_ts.as_ref(),
                                                         &mut exif_worker,
                                                         dec_ref,
+                                                        &cancel_ref,
                                                         &meta_ref,
                                                         &errors_ref,
                                                     );
                                                     metadata_ok = ok;
                                                     wrote_meta = wrote;
+                                                } else if needs_exif
+                                                    && exif_worker.is_none()
+                                                    && metadata_ok
+                                                {
+                                                    if let Some(ref t) = effective_ts {
+                                                        paths::apply_os_file_times(&dest, t);
+                                                    }
+                                                    metadata_ok = false;
+                                                    errors_ref.lock().unwrap().push(
+                                                        ProcessErrorItem {
+                                                            file: job.file_name.clone(),
+                                                            reason: "ExifTool is not available; file was copied without writing metadata".into(),
+                                                        },
+                                                    );
                                                 } else if !preserve_exif
                                                     && let Some(ref t) = effective_ts
                                                 {
@@ -1074,6 +1355,8 @@ pub fn run_export_with_sink(
                                                     &dest,
                                                     metadata_ok,
                                                     wrote_meta,
+                                                    false,
+                                                    false,
                                                     out_ref,
                                                     dec_ref,
                                                     &reserved_ref,
@@ -1104,7 +1387,8 @@ pub fn run_export_with_sink(
                                     EXIF_HEADER_READ_BYTES,
                                     &mut zip_cache,
                                     |header| {
-                                        let (_, effective_ts) = resolve_dest_timestamp(job, header);
+                                        let (_, effective_ts) =
+                                            resolve_dest_timestamp(job, header);
                                         let ext_override = if dec_ref.fix_wrong_extensions {
                                             archive::detect_wrong_extension(
                                                 &job.entry.logical_path,
@@ -1162,6 +1446,7 @@ pub fn run_export_with_sink(
                                                 effective_ts.as_ref(),
                                                 &mut exif_worker,
                                                 dec_ref,
+                                                &cancel_ref,
                                                 &meta_ref,
                                                 &errors_ref,
                                             );
@@ -1174,6 +1459,8 @@ pub fn run_export_with_sink(
                                             &dest,
                                             metadata_ok,
                                             wrote_meta,
+                                            false,
+                                            false,
                                             out_ref,
                                             dec_ref,
                                             &reserved_ref,
@@ -1219,6 +1506,7 @@ pub fn run_export_with_sink(
                             ts,
                             &mut exif_worker,
                             dec_ref,
+                            &cancel_ref,
                             &meta_ref,
                             &errors_ref,
                         );
@@ -1228,6 +1516,8 @@ pub fn run_export_with_sink(
                             &task.dest,
                             metadata_ok,
                             wrote_meta,
+                            false,
+                            false,
                             out_ref,
                             dec_ref,
                             &reserved_ref,
@@ -1251,7 +1541,6 @@ pub fn run_export_with_sink(
         }
     });
 
-    // Flush & sync checkpoint durability before releasing handle (required on Windows before deletion)
     if let Err(e) = checkpoint_writer.flush_and_sync()
         && !ckpt_err_logged.swap(true, Ordering::SeqCst)
     {
@@ -1264,6 +1553,10 @@ pub fn run_export_with_sink(
 
     let was_cancelled = cancel.is_cancelled();
     let final_errors = match Arc::try_unwrap(errors) {
+        Ok(m) => m.into_inner().unwrap_or_default(),
+        Err(arc) => arc.lock().unwrap().clone(),
+    };
+    let final_warnings = match Arc::try_unwrap(warnings) {
         Ok(m) => m.into_inner().unwrap_or_default(),
         Err(arc) => arc.lock().unwrap().clone(),
     };
@@ -1282,5 +1575,6 @@ pub fn run_export_with_sink(
         resumed_count: resumed_count.load(Ordering::Relaxed),
         cancelled: was_cancelled,
         errors: final_errors,
+        warnings: final_warnings,
     })
 }

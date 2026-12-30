@@ -149,6 +149,7 @@ export function ReportsScreen() {
   }
 
   const errorCount = processReport.errors.length;
+  const exportWarnings = processReport.warnings ?? [];
   const resumedCount = processReport.resumedCount ?? 0;
   const totalInLibrary = processReport.exportedCount + resumedCount;
   const hardlinksCreated = processReport.hardlinksCreated ?? 0;
@@ -380,6 +381,28 @@ export function ReportsScreen() {
           }
           items={statItems}
         />
+
+        {exportWarnings.length > 0 && (
+  <Banner
+    tone="warning"
+    title={`Export completed with ${exportWarnings.length.toLocaleString()} ${
+      exportWarnings.length === 1 ? "warning" : "warnings"
+    }`}
+  >
+    <ul className="list-disc pl-4 space-y-0.5 font-mono ts-caption">
+      {exportWarnings.slice(0, 8).map((w, idx) => (
+        <li key={idx} className="break-all">
+          {w}
+        </li>
+      ))}
+    </ul>
+    {exportWarnings.length > 8 && (
+      <div className="mt-1 ts-caption text-[var(--text-muted)]">
+        and {(exportWarnings.length - 8).toLocaleString()} more (included in the JSON report)
+      </div>
+    )}
+  </Banner>
+)}
 
         {/* Destination Path */}
         <section className="space-y-2">

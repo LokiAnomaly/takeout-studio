@@ -48,7 +48,7 @@ pub fn scan_sources(paths: &[String]) -> Result<ScanSummary, String> {
     let mut media_entries: Vec<ArchiveEntry> = Vec::new();
     let mut trash_files: Vec<String> = Vec::new();
     let mut json_logical_set: HashSet<PathBuf> = HashSet::new();
-    let mut json_lookup: HashMap<PathBuf, ArchiveEntry> = HashMap::new();
+    let mut json_lookup: HashMap<PathBuf, Vec<(usize, ArchiveEntry)>> = HashMap::new();
     let mut album_dirs: HashSet<PathBuf> = HashSet::new();
 
     for entry in collected.entries {
@@ -88,7 +88,10 @@ pub fn scan_sources(paths: &[String]) -> Result<ScanSummary, String> {
         } else if archive::is_json_path(&entry.logical_path) {
             json_sidecars += 1;
             json_logical_set.insert(entry.logical_path.clone());
-            json_lookup.insert(entry.logical_path.clone(), entry);
+            json_lookup
+                .entry(entry.logical_path.clone())
+                .or_default()
+                .push((entry.source_id, entry));
         } else {
             ignored_files += 1;
         }
@@ -160,11 +163,24 @@ pub fn scan_sources(paths: &[String]) -> Result<ScanSummary, String> {
                 &dir_index,
             ) {
                 DetailedMatch::Matched(json_logical) => {
-                    let json_raw = preloaded_jsons.get(&json_logical).cloned().or_else(|| {
-                        json_lookup
-                            .get(&json_logical)
-                            .and_then(|je| je.read_to_string(cache).ok())
-                    });
+                    let json_raw = preloaded_jsons
+                        .get(&(entry.source_id, json_logical.clone()))
+                        .or_else(|| {
+                            preloaded_jsons
+                                .iter()
+                                .find(|((_, p), _)| p == &json_logical)
+                                .map(|(_, v)| v)
+                        })
+                        .cloned()
+                        .or_else(|| {
+                            json_lookup.get(&json_logical).and_then(|cands| {
+                                cands
+                                    .iter()
+                                    .find(|(sid, _)| *sid == entry.source_id)
+                                    .or_else(|| cands.first())
+                                    .and_then(|(_, je)| je.read_to_string(cache).ok())
+                            })
+                        });
 
                     let suspicious_date = json_raw
                         .as_deref()
