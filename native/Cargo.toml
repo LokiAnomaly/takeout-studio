@@ -2,7 +2,7 @@
 name = "takeout-studio-native"
 version = "0.1.1"
 edition = "2024"
-license = "GPL-3.0-or-later"
+license = "GPL-3.0-only"
 
 [dependencies]
 # Skia rasterises text with DirectWrite on Windows, which is sharper than the default renderer.

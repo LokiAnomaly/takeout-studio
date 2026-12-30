@@ -114,6 +114,6 @@ The result is `native\target\release\takeout-studio-native.exe`. You also need P
 
 ## License
 
-The port is licensed under [GPL-3.0-or-later](LICENSE). The engine in `src-tauri/` is [MIT](../LICENSE). Bundled ExifTool is by Phil Harvey; see the [third-party licenses](../src-tauri/resources/THIRD-PARTY-LICENSES.txt).
+The port's own code is licensed under [GPL-3.0-or-later](LICENSE). The engine in `src-tauri/` is [GPL-3.0-only](../LICENSE) since v1.0.0 (earlier releases were MIT), so the built app as a whole is distributed under GPL-3.0-only. Bundled ExifTool is by Phil Harvey; see the [third-party licenses](../src-tauri/resources/THIRD-PARTY-LICENSES.txt).
 
 **#MadeWithSlint**

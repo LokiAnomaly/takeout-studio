@@ -3,11 +3,16 @@
 
 import { Button, Palette, ProgressIndicator, ComboBox, Switch, ListView, ScrollView, LineEdit } from "std-widgets.slint";
 
+// Palette.color-scheme reads "unknown" while following Windows, so ask which text colour is in use.
+global Theme {
+    out property <bool> dark: Palette.foreground == #ffffff;
+}
+
 export struct Stat { label: string, value: string }
 
 component Card inherits Rectangle {
     border-radius: 7px;
-    background: Palette.color-scheme == ColorScheme.dark ? #ffffff0d : #ffffffb3;
+    background: Theme.dark ? #ffffff0d : #ffffffb3;
     VerticalLayout { @children }
 }
 
@@ -192,7 +197,7 @@ export component App inherits Window {
         page = 2;
     }
     // Nothing is painted over Mica; the solid colour is only for systems without it.
-    background: mica ? transparent : Palette.color-scheme == ColorScheme.dark ? #202020 : #f3f3f3;
+    background: mica ? transparent : Theme.dark ? #202020 : #f3f3f3;
 
     forward-focus: keys;
     changed page => { keys.focus(); }
@@ -393,13 +398,13 @@ export component App inherits Window {
             Card {
                 Row {
                     title: "Slint GUI port by Loki Δ∇∆ (LokiAnomaly)";
-                    note: "Open source (GPL-3.0-or-later).";
+                    note: "Port code is GPL-3.0-or-later. The app as a whole is GPL-3.0-only.";
                 }
             }
             Card {
                 Row {
                     title: "Original Takeout Studio by nuweshhh";
-                    note: "Engine and original app, MIT License.";
+                    note: "Engine and original app, GPL-3.0-only (MIT before v1.0.0).";
                 }
             }
             Card {
