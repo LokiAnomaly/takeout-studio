@@ -66,7 +66,7 @@ The port does not currently have:
 
 - macOS or Linux builds
 - the update checker
-- themes
+- a theme switch (it follows the Windows light or dark setting)
 
 ## Building from source
 
