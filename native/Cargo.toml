@@ -1,6 +1,6 @@
 [package]
 name = "takeout-studio-native"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -11,6 +11,8 @@ tauri = { path = "tauri-stub" }
 sysinfo = "0.40.5"
 include_dir = "0.7"
 rfd = "0.18"
+# The system's TLS and certificate store (SChannel on Windows), so proxies trusted by Windows work.
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
 # engine dependencies, matching ../src-tauri
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
