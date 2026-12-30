@@ -16,7 +16,6 @@
 slint::include_modules!();
 
 use processor::CancelToken;
-use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 use processor::ProgressSink;
 use std::{cell::RefCell, rc::Rc};
 
@@ -95,48 +94,18 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let (weak, src) = (app.as_weak(), sources.clone());
     app.on_pick_folder(move || {
-        if let (Some(app), Some(dirs)) = (weak.upgrade(), rfd::FileDialog::new().pick_folders()) {
-            add_sources(&app, &src, dirs);
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            *src.borrow_mut() = vec![dir.display().to_string()];
+            scan(weak.clone(), src.borrow().clone());
         }
     });
     let (weak, src) = (app.as_weak(), sources.clone());
     app.on_pick_archives(move || {
         let dialog = rfd::FileDialog::new().add_filter("Takeout archives", &["zip", "tgz", "gz"]);
-        if let (Some(app), Some(files)) = (weak.upgrade(), dialog.pick_files()) {
-            add_sources(&app, &src, files);
+        if let Some(files) = dialog.pick_files() {
+            *src.borrow_mut() = files.iter().map(|f| f.display().to_string()).collect();
+            scan(weak.clone(), src.borrow().clone());
         }
-    });
-    let (weak, src) = (app.as_weak(), sources.clone());
-    app.on_remove_source(move |i| {
-        let Some(app) = weak.upgrade() else { return };
-        if (i as usize) < src.borrow().len() {
-            src.borrow_mut().remove(i as usize);
-            sources_changed(&app, &src.borrow());
-        }
-    });
-    let (weak, src) = (app.as_weak(), sources.clone());
-    app.on_clear_sources(move || {
-        let Some(app) = weak.upgrade() else { return };
-        src.borrow_mut().clear();
-        sources_changed(&app, &[]);
-    });
-    // Windows reports one event per dropped item, so collect them before scanning once.
-    let (weak, src) = (app.as_weak(), sources.clone());
-    let dropped = Rc::new(RefCell::new(Vec::new()));
-    let drop_timer = slint::Timer::default();
-    app.window().on_winit_window_event(move |_, event| {
-        if let WindowEvent::DroppedFile(path) = event {
-            dropped.borrow_mut().push(path.clone());
-            let (weak, src, dropped) = (weak.clone(), src.clone(), dropped.clone());
-            drop_timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(100), move || {
-                let paths = std::mem::take(&mut *dropped.borrow_mut());
-                let Some(app) = weak.upgrade() else { return };
-                if !app.get_busy() && !app.get_exporting() {
-                    add_sources(&app, &src, paths);
-                }
-            });
-        }
-        EventResult::Propagate
     });
     let (weak, src) = (app.as_weak(), sources.clone());
     app.on_pick_output(move || {
@@ -159,7 +128,6 @@ fn main() -> Result<(), slint::PlatformError> {
         let new = Job { paths: src.borrow().clone(), out: app.get_output().to_string(), decisions: decisions(&app) };
         *job.borrow_mut() = Some(new.clone());
         let resume = app.get_can_resume() && app.get_resume();
-        save_settings(&app);
         export(&app, &mut token.borrow_mut(), new, resume);
     });
     let (weak, token, job) = (app.as_weak(), cancel.clone(), last.clone());
@@ -191,7 +159,6 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = std::process::Command::new("explorer").arg(app.get_output().as_str()).spawn();
         }
     });
-    load_settings(&app);
     app.show()?;
     // The native window only exists once the event loop is running.
     #[cfg(windows)]
@@ -206,9 +173,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-    let result = slint::run_event_loop();
-    save_settings(&app);
-    result
+    slint::run_event_loop()
 }
 
 /// What one export was started with, kept so that a retry uses the same.
@@ -259,84 +224,6 @@ fn export(app: &App, token: &mut CancelToken, job: Job, resume: bool) {
                 }
             });
         });
-}
-
-fn add_sources(app: &App, sources: &RefCell<Vec<String>>, paths: Vec<std::path::PathBuf>) {
-    let mut changed = false;
-    for path in paths {
-        let name = path.to_string_lossy().to_lowercase();
-        let usable = path.is_dir() || [".zip", ".tgz", ".tar.gz"].iter().any(|e| name.ends_with(e));
-        let text = path.display().to_string();
-        if usable && !sources.borrow().contains(&text) {
-            sources.borrow_mut().push(text);
-            changed = true;
-        }
-    }
-    if changed {
-        app.set_page(0);
-        sources_changed(app, &sources.borrow());
-    }
-}
-
-fn sources_changed(app: &App, sources: &[String]) {
-    let list: Vec<slint::SharedString> = sources.iter().map(Into::into).collect();
-    app.set_sources(slint::ModelRc::new(slint::VecModel::from(list)));
-    if sources.is_empty() {
-        app.set_has_result(false);
-        app.set_can_resume(false);
-        app.set_status("Add or drop Takeout folders and archives.".into());
-    } else {
-        scan(app.as_weak(), sources.to_vec());
-    }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Settings {
-    choices: [i32; 7],
-    toggles: [bool; 5],
-    output: String,
-}
-
-fn settings_file() -> Option<std::path::PathBuf> {
-    Some(std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("TakeoutStudioNative").join("settings.json"))
-}
-
-fn save_settings(app: &App) {
-    let settings = Settings {
-        choices: [
-            app.get_missing_rule(), app.get_duplicate_rule(), app.get_ambiguous_rule(), app.get_output_mode(),
-            app.get_album_mode(), app.get_timezone_mode(), app.get_suspicious_rule(),
-        ],
-        toggles: [app.get_skip_trash(), app.get_favorites(), app.get_people(), app.get_fix_extensions(), app.get_skip_corrupted()],
-        output: app.get_output().into(),
-    };
-    let Some(file) = settings_file() else { return };
-    let Ok(json) = serde_json::to_string_pretty(&settings) else { return };
-    if let Some(dir) = file.parent() {
-        // Losing preferences is harmless, so a failed write is ignored.
-        let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&file, json));
-    }
-}
-
-fn load_settings(app: &App) {
-    let Some(text) = settings_file().and_then(|f| std::fs::read_to_string(f).ok()) else { return };
-    let Ok(s) = serde_json::from_str::<Settings>(&text) else { return };
-    // Clamped, so that a hand-edited file cannot select a choice that does not exist.
-    let [missing, duplicate, ambiguous, mode, album, timezone, suspicious] = s.choices;
-    app.set_missing_rule(missing.clamp(0, 2));
-    app.set_duplicate_rule(duplicate.clamp(0, 1));
-    app.set_ambiguous_rule(ambiguous.clamp(0, 1));
-    app.set_output_mode(mode.clamp(0, 2));
-    app.set_album_mode(album.clamp(0, 3));
-    app.set_timezone_mode(timezone.clamp(0, 2));
-    app.set_suspicious_rule(suspicious.clamp(0, 2));
-    let [trash, favorites, people, extensions, corrupted] = s.toggles;
-    app.set_skip_trash(trash);
-    app.set_favorites(favorites);
-    app.set_people(people);
-    app.set_fix_extensions(extensions);
-    app.set_skip_corrupted(corrupted);
-    app.set_output(s.output.into());
 }
 
 /// Checks the destination against the current sources and settings.
@@ -449,7 +336,6 @@ fn scan(weak: slint::Weak<App>, paths: Vec<String>) {
                     app.set_flags(slint::ModelRc::new(slint::VecModel::from(lists)));
                     app.set_flag_names(slint::ModelRc::new(slint::VecModel::from(names)));
                     app.set_has_result(true);
-                    app.invoke_settings_changed();
                 }
                 Err(e) => app.set_status(format!("Scan failed: {e}").into()),
             }
