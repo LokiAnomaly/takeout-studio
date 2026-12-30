@@ -17,7 +17,7 @@ pub use output::create_album_hardlink;
 #[cfg(test)]
 pub use paths::validate_source_dest_overlap;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) use paths::apply_os_file_times;
 
 use crate::archive::{self, ArchiveEntry, EntrySource, ZipCache};
