@@ -36,6 +36,7 @@ At startup the app asks `api.github.com` whether this repository has a newer rel
 
 1. **Import:** add or drop any mix of extracted Takeout folders and `.zip` / `.tgz` / `.tar.gz` archives. Each change starts a new scan.
 2. **Review:** set the timezone conversion and the rules below.
+Confirm the review to unlock the export.
 3. **Export:** choose a destination, folder structure and album handling, then **Start export**.
 4. **Report:** see the counts and any errors, and open the output folder.
 
@@ -69,7 +70,8 @@ If the destination holds a checkpoint from an export with the same settings, **R
 The port does not currently have:
 
 - macOS or Linux builds
-- a theme switch (it follows the Windows light or dark setting)
+- the four colour themes (it offers light, dark or the Windows setting)
+- installing updates from inside the app (it links to the releases page)
 
 ## Building from source
 
