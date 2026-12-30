@@ -1,9 +1,9 @@
 [package]
 name = "takeout-studio"
-version = "0.9.0"
+version = "1.0.0"
 description = "Local-first cross-platform desktop utility to restore, audit, deduplicate, and export Google Photos Takeout archives."
 authors = ["Anshuman Tripathy"]
-license = "MIT"
+license = "GPL-3.0-only"
 edition = "2024"
 
 [lib]

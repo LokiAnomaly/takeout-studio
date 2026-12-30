@@ -15,6 +15,7 @@ import {
   useWorkspaceStore,
   areSourcesStale,
 } from "../store/useWorkspaceStore";
+import { onScanProgress, type ScanProgress } from "../api/events";
 import {
   PageFrame,
   Panel,
@@ -52,6 +53,7 @@ export function ImportAnalyzeScreen() {
   const showToast = useWorkspaceStore((s) => s.showToast);
 
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [copiedError, setCopiedError] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
@@ -75,6 +77,25 @@ export function ImportAnalyzeScreen() {
       setElapsedSeconds(Math.floor((Date.now() - started) / 1000));
     }, 500);
     return () => window.clearInterval(timer);
+  }, [isScanning]);
+
+  useEffect(() => {
+    if (!isScanning) {
+      setScanProgress(null);
+      return;
+    }
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void onScanProgress((p) => {
+      if (!cancelled) setScanProgress(p);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
   }, [isScanning]);
 
   async function handleAddArchives() {
@@ -425,25 +446,28 @@ export function ImportAnalyzeScreen() {
           <Panel className="space-y-3" aria-live="polite">
             <div className="flex items-center justify-between gap-4">
               <div className="ts-section text-[var(--text-primary)]">
-                Reading {sourceCountLabel}
+                {scanProgress?.stage ?? `Reading ${sourceCountLabel}`}
               </div>
               <span className="ts-caption tabular-nums text-[var(--text-muted)]">
-                Elapsed {formatElapsed(elapsedSeconds)}
+                {scanProgress && scanProgress.total > 0
+                  ? `${Math.round(scanProgress.percent)}% · ${formatElapsed(
+                      elapsedSeconds
+                    )}`
+                  : `Elapsed ${formatElapsed(elapsedSeconds)}`}
               </span>
             </div>
             <ProgressBar
-              indeterminate
-              label={`Reading ${sourceCountLabel}`}
+              indeterminate={!scanProgress || scanProgress.total === 0}
+              value={
+                scanProgress && scanProgress.total > 0
+                  ? scanProgress.percent
+                  : undefined
+              }
+              label={scanProgress?.stage ?? `Reading ${sourceCountLabel}`}
             />
             <p className="ts-caption text-[var(--text-muted)]">
-              Indexing media, pairing{" "}
-              <abbr
-                title="A small .json file Google Takeout exports alongside each photo with its original date, GPS, and album info."
-                className="underline decoration-dotted underline-offset-2 cursor-help"
-              >
-                sidecar
-              </abbr>{" "}
-              files, and auditing file health. Originals are not modified.
+              {scanProgress?.detail ??
+                "Indexing media, pairing sidecar files, and auditing file health. Originals are not modified."}
             </p>
           </Panel>
         )}

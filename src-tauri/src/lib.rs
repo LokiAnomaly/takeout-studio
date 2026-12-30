@@ -24,18 +24,18 @@ struct LastExportDirState(Mutex<Option<PathBuf>>);
 
 #[tauri::command]
 async fn scan_takeout(
+    app: tauri::AppHandle,
     path: Option<String>,
     paths: Option<Vec<String>>,
 ) -> Result<ScanSummary, String> {
     let resolved: Vec<String> = match (paths, path) {
         (Some(list), _) if !list.is_empty() => list,
         (_, Some(single)) if !single.trim().is_empty() => vec![single],
-        _ => return Err("No folder or archive provided.".into()),
+        _ => return Err("Please select at least one Takeout folder or archive.".into()),
     };
-
-    tauri::async_runtime::spawn_blocking(move || scanner::scan_sources(&resolved))
+    tauri::async_runtime::spawn_blocking(move || scanner::scan_sources_with_app(&app, &resolved))
         .await
-        .map_err(|e| format!("Scanner task failed: {}", e))?
+        .map_err(|e| format!("Scan task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -184,6 +184,17 @@ fn open_url(url: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    std::panic::set_hook(Box::new(|info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let log_path = std::env::temp_dir().join("takeout-studio-panic.log");
+        let _ = std::fs::write(&log_path, format!("PANIC: {info}\n\nBacktrace:\n{bt}\n"));
+    }));
+
+    // Windows defaults to a 1 MB thread stack; give Rayon workers an 8 MB stack
+    // so 100k+ item parallel iterators and ZIP/EXIF parsers never overflow.
+    let _ = rayon::ThreadPoolBuilder::new()
+        .stack_size(8 * 1024 * 1024)
+        .build_global();
     tauri::Builder::default()
         .manage(updater::VerifiedUpdateState::default())
         .manage(processor::ExportCancelState::default())
