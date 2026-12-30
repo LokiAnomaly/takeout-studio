@@ -293,7 +293,26 @@ pub(crate) fn build_export_plan(
                 .unwrap_or(&indices[0])
         };
 
-        let groups = dedup::find_duplicate_groups(&eligible_media);
+        let groups = dedup::find_duplicate_groups_with_progress(&eligible_media, |done, total| {
+            let pct = if total > 0 {
+                (done as f64 / total as f64) * 100.0
+            } else {
+                0.0
+            };
+            sink.emit(ProcessProgress {
+                current: done,
+                total: total.max(1),
+                bytes_processed: 0,
+                total_bytes: 0,
+                percent: pct,
+                current_file: format!("Hashing duplicate candidates ({done} / {total})..."),
+                stage: "Deduplicating".into(),
+                files_per_sec: 0.0,
+                mb_per_sec: 0.0,
+                eta_seconds: None,
+            });
+        });
+
         for group in groups {
             if group.len() < 2 {
                 continue;
@@ -357,10 +376,13 @@ pub(crate) fn build_export_plan(
         }
     }
 
-    // 3. Parallel job preparation & sidecar parsing
+    // 3. Parallel job preparation & sidecar parsing grouped by source_id
+    let prep_total = eligible_media.len().max(1) as u64;
+    let prep_done = AtomicU64::new(0);
+
     sink.emit(ProcessProgress {
         current: 0,
-        total: eligible_media.len().max(1) as u64,
+        total: prep_total,
         bytes_processed: 0,
         total_bytes: 0,
         percent: 0.0,
@@ -371,134 +393,171 @@ pub(crate) fn build_export_plan(
         eta_seconds: None,
     });
 
+    // Group by source_id so each ZIP central directory is opened ONCE per source
+    let mut by_source: HashMap<usize, Vec<(usize, ArchiveEntry, DetailedMatch)>> = HashMap::new();
+    for (idx, (entry, detailed)) in eligible_media.into_iter().zip(eligible_matches).enumerate() {
+        by_source
+            .entry(entry.source_id)
+            .or_default()
+            .push((idx, entry, detailed));
+    }
+    let source_batches: Vec<Vec<(usize, ArchiveEntry, DetailedMatch)>> =
+        by_source.into_values().collect();
+
     let warnings_prep = Arc::clone(&warnings);
-    let jobs: Vec<ExportJob> = eligible_media
+    let jobs: Vec<ExportJob> = source_batches
         .into_par_iter()
-        .zip(eligible_matches.into_par_iter())
-        .enumerate()
-        .map_init(ZipCache::new, |prep_cache, (idx, (entry, detailed))| {
-            if cancel.is_cancelled() {
-                return None;
-            }
+        .flat_map_iter(|batch| {
+            let mut prep_cache = ZipCache::new();
+            let mut out = Vec::with_capacity(batch.len());
 
-            if skip_indices.contains(&idx) {
-                skipped_count.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
+            for (idx, entry, detailed) in batch {
+                if cancel.is_cancelled() {
+                    break;
+                }
 
-            let ckpt_key =
-                checkpoint::entry_key(&entry.unique_source_tag(), &entry.logical_path, entry.size);
-            if fully_resumed_keys.contains(&ckpt_key) {
-                resumed_count.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
+                let d = prep_done.fetch_add(1, Ordering::Relaxed) + 1;
+                if d.is_multiple_of(500) || d == prep_total {
+                    sink.emit(ProcessProgress {
+                        current: d,
+                        total: prep_total,
+                        bytes_processed: 0,
+                        total_bytes: 0,
+                        percent: (d as f64 / prep_total as f64) * 100.0,
+                        current_file: format!("Prepared {d} of {prep_total} files..."),
+                        stage: "Preparing export".into(),
+                        files_per_sec: 0.0,
+                        mb_per_sec: 0.0,
+                        eta_seconds: None,
+                    });
+                }
 
-            let retry_state = partial_by_key.get(&ckpt_key).map(|prev| RetryState {
-                existing_dest: out_root.join(&prev.dest_rel),
-                metadata_done: prev.metadata_done,
-                metadata_written: prev.metadata_written,
-                album_links_done: prev.album_links_done,
-            });
+                if skip_indices.contains(&idx) {
+                    skipped_count.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
 
-            let file_name = entry
-                .logical_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
-                .to_string();
+                let ckpt_key = checkpoint::entry_key(
+                    &entry.unique_source_tag(),
+                    &entry.logical_path,
+                    entry.size,
+                );
+                if fully_resumed_keys.contains(&ckpt_key) {
+                    resumed_count.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
 
-            let mut album_links = links_by_primary.get(&idx).cloned().unwrap_or_default();
-            if use_hardlinks
-                && decisions.output_mode != OutputMode::Preserve
-                && let Some(self_album) = album_folder_name(&entry.logical_path)
-                && !album_links.iter().any(|l| l.album_name == self_album)
-            {
-                album_links.push(AlbumLink {
-                    album_name: self_album,
-                    logical_path: entry.logical_path.clone(),
+                let retry_state = partial_by_key.get(&ckpt_key).map(|prev| RetryState {
+                    existing_dest: out_root.join(&prev.dest_rel),
+                    metadata_done: prev.metadata_done,
+                    metadata_written: prev.metadata_written,
+                    album_links_done: prev.album_links_done,
+                });
+
+                let file_name = entry
+                    .logical_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+
+                let mut album_links = links_by_primary.get(&idx).cloned().unwrap_or_default();
+                if use_hardlinks
+                    && decisions.output_mode != OutputMode::Preserve
+                    && let Some(self_album) = album_folder_name(&entry.logical_path)
+                    && !album_links.iter().any(|l| l.album_name == self_album)
+                {
+                    album_links.push(AlbumLink {
+                        album_name: self_album,
+                        logical_path: entry.logical_path.clone(),
+                    });
+                }
+
+                let read_json =
+                    |jl: &Path, source_id: usize, cache: &mut ZipCache| -> Option<String> {
+                        match sidecars.read_sidecar(jl, source_id, cache) {
+                            Ok(opt) => opt,
+                            Err(err) => {
+                                warnings_prep.lock().unwrap().push(format!(
+                                    "{} — Could not read JSON sidecar: {}",
+                                    file_name, err
+                                ));
+                                None
+                            }
+                        }
+                    };
+
+                let metadata: Option<ParsedMetadata> = match detailed {
+                    DetailedMatch::Matched(json_logical) => {
+                        match read_json(&json_logical, entry.source_id, &mut prep_cache) {
+                            Some(raw) => {
+                                match parse_sidecar_raw(&raw, &entry.logical_path, decisions) {
+                                    Some(parsed) => Some(parsed),
+                                    None => {
+                                        warnings_prep.lock().unwrap().push(format!(
+                                            "{} — Malformed JSON sidecar could not be parsed",
+                                            file_name
+                                        ));
+                                        None
+                                    }
+                                }
+                            }
+                            None => None,
+                        }
+                    }
+                    DetailedMatch::Ambiguous(candidates) => {
+                        if decisions.ambiguous_rule == AmbiguousRule::UseFirstMatch {
+                            candidates
+                                .first()
+                                .and_then(|jl| read_json(jl, entry.source_id, &mut prep_cache))
+                                .and_then(|raw| {
+                                    parse_sidecar_raw(&raw, &entry.logical_path, decisions)
+                                })
+                        } else {
+                            None
+                        }
+                    }
+                    DetailedMatch::Missing => match decisions.missing_date_rule {
+                        MissingDateRule::ParseFilename => {
+                            dates::parse_date_from_filename(&entry.logical_path).map(|dt| {
+                                ParsedMetadata {
+                                    timestamp: Some(timezone::resolve_local_filename_timestamp(dt)),
+                                    gps: None,
+                                    description: None,
+                                    favorited: false,
+                                    people: Vec::new(),
+                                    fallback_only: true,
+                                }
+                            })
+                        }
+                        MissingDateRule::UseFolderYear => {
+                            dates::parse_year_from_folder(&entry.logical_path).map(|dt| {
+                                ParsedMetadata {
+                                    timestamp: Some(timezone::resolve_local_filename_timestamp(dt)),
+                                    gps: None,
+                                    description: None,
+                                    favorited: false,
+                                    people: Vec::new(),
+                                    fallback_only: true,
+                                }
+                            })
+                        }
+                        MissingDateRule::KeepAsIs | MissingDateRule::Skip => None,
+                    },
+                };
+
+                out.push(ExportJob {
+                    entry,
+                    file_name,
+                    checkpoint_key: ckpt_key,
+                    metadata,
+                    album_links,
+                    retry_state,
                 });
             }
 
-            let read_json = |jl: &Path, source_id: usize, cache: &mut ZipCache| -> Option<String> {
-                match sidecars.read_sidecar(jl, source_id, cache) {
-                    Ok(opt) => opt,
-                    Err(err) => {
-                        warnings_prep.lock().unwrap().push(format!(
-                            "{} — Could not read JSON sidecar: {}",
-                            file_name, err
-                        ));
-                        None
-                    }
-                }
-            };
-
-            let metadata: Option<ParsedMetadata> = match detailed {
-                DetailedMatch::Matched(json_logical) => {
-                    match read_json(&json_logical, entry.source_id, prep_cache) {
-                        Some(raw) => {
-                            match parse_sidecar_raw(&raw, &entry.logical_path, decisions) {
-                                Some(parsed) => Some(parsed),
-                                None => {
-                                    warnings_prep.lock().unwrap().push(format!(
-                                        "{} — Malformed JSON sidecar could not be parsed",
-                                        file_name
-                                    ));
-                                    None
-                                }
-                            }
-                        }
-                        None => None,
-                    }
-                }
-                DetailedMatch::Ambiguous(candidates) => {
-                    if decisions.ambiguous_rule == AmbiguousRule::UseFirstMatch {
-                        candidates
-                            .first()
-                            .and_then(|jl| read_json(jl, entry.source_id, prep_cache))
-                            .and_then(|raw| parse_sidecar_raw(&raw, &entry.logical_path, decisions))
-                    } else {
-                        None
-                    }
-                }
-                DetailedMatch::Missing => match decisions.missing_date_rule {
-                    MissingDateRule::ParseFilename => {
-                        dates::parse_date_from_filename(&entry.logical_path).map(|dt| {
-                            ParsedMetadata {
-                                timestamp: Some(timezone::resolve_local_filename_timestamp(dt)),
-                                gps: None,
-                                description: None,
-                                favorited: false,
-                                people: Vec::new(),
-                                fallback_only: true,
-                            }
-                        })
-                    }
-                    MissingDateRule::UseFolderYear => {
-                        dates::parse_year_from_folder(&entry.logical_path).map(|dt| {
-                            ParsedMetadata {
-                                timestamp: Some(timezone::resolve_local_filename_timestamp(dt)),
-                                gps: None,
-                                description: None,
-                                favorited: false,
-                                people: Vec::new(),
-                                fallback_only: true,
-                            }
-                        })
-                    }
-                    MissingDateRule::KeepAsIs | MissingDateRule::Skip => None,
-                },
-            };
-
-            Some(ExportJob {
-                entry,
-                file_name,
-                checkpoint_key: ckpt_key,
-                metadata,
-                album_links,
-                retry_state,
-            })
+            out
         })
-        .flatten()
         .collect();
 
     ExportPlan {

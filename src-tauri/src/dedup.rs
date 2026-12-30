@@ -1,11 +1,17 @@
 use crate::archive::{ArchiveEntry, ZipCache};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Computes exact byte-identical groups across folders, `.zip`, and `.tgz` archives.
-/// Reuses `precomputed_hash` on `.tgz` entries and runs size -> 64 KB prefix -> full BLAKE3
-/// for Disk/ZIP entries. Returns groups containing >= 2 matching indices (sorted ascending).
-pub fn find_duplicate_groups(media_entries: &[ArchiveEntry]) -> Vec<Vec<usize>> {
+/// Same as `find_duplicate_groups`, but groups I/O by `source_id` (opening each ZIP once)
+/// and invokes `on_progress(done, total)` during hashing stages.
+pub fn find_duplicate_groups_with_progress<F>(
+    media_entries: &[ArchiveEntry],
+    on_progress: F,
+) -> Vec<Vec<usize>>
+where
+    F: Fn(u64, u64) + Sync,
+{
     let mut by_size: HashMap<u64, Vec<usize>> = HashMap::new();
     for (idx, entry) in media_entries.iter().enumerate() {
         if entry.size > 0 {
@@ -38,17 +44,37 @@ pub fn find_duplicate_groups(media_entries: &[ArchiveEntry]) -> Vec<Vec<usize>> 
         }
     }
 
-    // 64 KB prefix stage for pure Disk/ZIP size collisions
+    // 64 KB prefix stage grouped by source_id so each ZIP central directory is opened ONCE
     if !prefix_stage_candidates.is_empty() {
-        let prefix_hashes: Vec<(usize, [u8; 32])> = prefix_stage_candidates
-            .par_iter()
-            .map_init(ZipCache::new, |cache, &idx| {
-                media_entries[idx]
-                    .read_prefix(65_536, cache)
-                    .ok()
-                    .map(|buf| (idx, *blake3::hash(&buf).as_bytes()))
+        let total = prefix_stage_candidates.len() as u64;
+        let done = AtomicU64::new(0);
+        on_progress(0, total);
+
+        let mut by_source: HashMap<usize, Vec<usize>> = HashMap::new();
+        for idx in prefix_stage_candidates {
+            by_source
+                .entry(media_entries[idx].source_id)
+                .or_default()
+                .push(idx);
+        }
+        let source_batches: Vec<Vec<usize>> = by_source.into_values().collect();
+
+        let prefix_hashes: Vec<(usize, [u8; 32])> = source_batches
+            .into_par_iter()
+            .flat_map_iter(|batch| {
+                let mut cache = ZipCache::new();
+                let mut out = Vec::with_capacity(batch.len());
+                for idx in batch {
+                    if let Ok(buf) = media_entries[idx].read_prefix(65_536, &mut cache) {
+                        out.push((idx, *blake3::hash(&buf).as_bytes()));
+                    }
+                    let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if d.is_multiple_of(250) || d == total {
+                        on_progress(d, total);
+                    }
+                }
+                out
             })
-            .flatten()
             .collect();
 
         let mut by_prefix: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
@@ -65,12 +91,35 @@ pub fn find_duplicate_groups(media_entries: &[ArchiveEntry]) -> Vec<Vec<usize>> 
 
     let mut all_hashes: Vec<(usize, [u8; 32])> = precomputed_pairs;
     if !direct_full_candidates.is_empty() {
-        let computed: Vec<(usize, [u8; 32])> = direct_full_candidates
-            .par_iter()
-            .map_init(ZipCache::new, |cache, &idx| {
-                media_entries[idx].hash_full(cache).map(|h| (idx, h))
+        let total = direct_full_candidates.len() as u64;
+        let done = AtomicU64::new(0);
+        on_progress(0, total);
+
+        let mut by_source: HashMap<usize, Vec<usize>> = HashMap::new();
+        for idx in direct_full_candidates {
+            by_source
+                .entry(media_entries[idx].source_id)
+                .or_default()
+                .push(idx);
+        }
+        let source_batches: Vec<Vec<usize>> = by_source.into_values().collect();
+
+        let computed: Vec<(usize, [u8; 32])> = source_batches
+            .into_par_iter()
+            .flat_map_iter(|batch| {
+                let mut cache = ZipCache::new();
+                let mut out = Vec::with_capacity(batch.len());
+                for idx in batch {
+                    if let Some(h) = media_entries[idx].hash_full(&mut cache) {
+                        out.push((idx, h));
+                    }
+                    let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if d.is_multiple_of(100) || d == total {
+                        on_progress(d, total);
+                    }
+                }
+                out
             })
-            .flatten()
             .collect();
         all_hashes.extend(computed);
     }
@@ -92,20 +141,18 @@ pub fn find_duplicate_groups(media_entries: &[ArchiveEntry]) -> Vec<Vec<usize>> 
     groups
 }
 
-/// Returns the indices of extra duplicate copies (preserving the first occurrence).
-pub fn find_duplicate_indices(media_entries: &[ArchiveEntry]) -> HashSet<usize> {
-    let mut dup_indices = HashSet::new();
-    for group in find_duplicate_groups(media_entries) {
-        for idx in group.into_iter().skip(1) {
-            dup_indices.insert(idx);
-        }
-    }
-    dup_indices
-}
-
-/// Returns display paths of exact byte-identical duplicate media files (extra copies beyond the first).
-pub fn find_duplicates_entries(media_entries: &[ArchiveEntry]) -> Vec<String> {
-    let mut dup_indices: Vec<usize> = find_duplicate_indices(media_entries).into_iter().collect();
+pub fn find_duplicates_entries_with_progress<F>(
+    media_entries: &[ArchiveEntry],
+    on_progress: F,
+) -> Vec<String>
+where
+    F: Fn(u64, u64) + Sync,
+{
+    let mut dup_indices: Vec<usize> =
+        find_duplicate_groups_with_progress(media_entries, on_progress)
+            .into_iter()
+            .flat_map(|g| g.into_iter().skip(1))
+            .collect();
     dup_indices.sort_unstable();
     dup_indices
         .into_iter()
