@@ -162,6 +162,12 @@ export component App inherits Window {
     callback pick-folder();
     callback pick-archives();
     callback open-project();
+    callback check-for-updates();
+    callback open-releases();
+    in-out property <bool> check-updates: true;
+    in property <bool> checking-updates;
+    in property <bool> update-available;
+    in property <string> update-status: "Not checked yet.";
     in property <string> version;
     in property <string> needed;
     // Nothing is painted over Mica; the solid colour is only for systems without it.
@@ -207,6 +213,8 @@ export component App inherits Window {
                 if page == i: Rectangle { x: 0; width: 3px; height: 16px; border-radius: 2px; background: Palette.accent-background; }
                 Image { x: 14px; y: 9px; width: 18px; height: 18px; source: item.icon; colorize: Palette.foreground; }
                 Text { x: 44px; height: parent.height; text: item.name; vertical-alignment: center; }
+                // A dot on About when a newer release exists.
+                if i == 4 && update-available: Rectangle { x: parent.width - 18px; y: 14px; width: 8px; height: 8px; border-radius: 4px; background: Palette.accent-background; }
                 touch := TouchArea { clicked => { page = i; } }
             }
         }
@@ -330,6 +338,15 @@ export component App inherits Window {
                     title: "Takeout Studio " + version;
                     note: "Restores dates and metadata to a Google Photos Takeout. Metadata is written by ExifTool.";
                 }
+            }
+            Card {
+                Row {
+                    title: "Updates";
+                    note: update-status;
+                    if update-available: VerticalLayout { alignment: center; Button { text: "Open releases"; primary: true; clicked => { open-releases(); } } }
+                    VerticalLayout { alignment: center; Button { text: "Check now"; enabled: !checking-updates; clicked => { check-for-updates(); } } }
+                }
+                Toggle { title: "Check for updates at startup"; on <=> check-updates; }
             }
             Card {
                 Row {

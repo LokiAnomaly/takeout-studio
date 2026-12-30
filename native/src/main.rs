@@ -15,6 +15,8 @@
 
 slint::include_modules!();
 
+mod update;
+
 use processor::CancelToken;
 use slint::Model;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
@@ -96,6 +98,15 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Some(e) = exiftool_error {
         app.set_export_note(format!("Could not unpack ExifTool: {e}").into());
     }
+    let weak = app.as_weak();
+    app.on_check_for_updates(move || {
+        if let Some(app) = weak.upgrade() {
+            check_for_updates(&app);
+        }
+    });
+    app.on_open_releases(|| {
+        let _ = std::process::Command::new("explorer").arg(update::RELEASES).spawn();
+    });
     let sources = Rc::new(RefCell::new(Vec::<String>::new()));
     let cancel = Rc::new(RefCell::new(CancelToken::new()));
 
@@ -209,6 +220,9 @@ fn main() -> Result<(), slint::PlatformError> {
         app.set_shown_files(slint::ModelRc::new(slint::VecModel::from(files)));
     });
     load_settings(&app);
+    if app.get_check_updates() {
+        check_for_updates(&app);
+    }
     app.show()?;
     // The native window only exists once the event loop is running.
     #[cfg(windows)]
@@ -226,6 +240,25 @@ fn main() -> Result<(), slint::PlatformError> {
     let result = slint::run_event_loop();
     save_settings(&app);
     result
+}
+
+/// Runs in the background, so that a slow or missing network never holds up the window.
+fn check_for_updates(app: &App) {
+    app.set_update_status("Checking for updates…".into());
+    app.set_checking_updates(true);
+    let weak = app.as_weak();
+    std::thread::spawn(move || {
+        let result = update::newer_release();
+        let _ = weak.upgrade_in_event_loop(move |app| {
+            app.set_checking_updates(false);
+            app.set_update_available(matches!(result, Ok(Some(_))));
+            app.set_update_status(match result {
+                Ok(Some(tag)) => format!("Version {tag} is available."),
+                Ok(None) => "You have the latest version.".into(),
+                Err(e) => format!("Could not check for updates: {e}"),
+            }.into());
+        });
+    });
 }
 
 /// What one export was started with, kept so that a retry uses the same.
@@ -312,6 +345,13 @@ struct Settings {
     choices: [i32; 7],
     toggles: [bool; 5],
     output: String,
+    // Settings saved by 0.1.0 do not have this yet.
+    #[serde(default = "enabled")]
+    check_updates: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 fn settings_file() -> Option<std::path::PathBuf> {
@@ -326,6 +366,7 @@ fn save_settings(app: &App) {
         ],
         toggles: [app.get_skip_trash(), app.get_favorites(), app.get_people(), app.get_fix_extensions(), app.get_skip_corrupted()],
         output: app.get_output().into(),
+        check_updates: app.get_check_updates(),
     };
     let Some(file) = settings_file() else { return };
     let Ok(json) = serde_json::to_string_pretty(&settings) else { return };
@@ -354,6 +395,7 @@ fn load_settings(app: &App) {
     app.set_fix_extensions(extensions);
     app.set_skip_corrupted(corrupted);
     app.set_output(s.output.into());
+    app.set_check_updates(s.check_updates);
 }
 
 /// Checks the destination against the current sources and settings.

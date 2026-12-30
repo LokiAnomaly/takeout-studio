@@ -28,6 +28,10 @@ On first launch, ExifTool is unpacked to `%LOCALAPPDATA%\TakeoutStudioNative\<ve
 
 Open the repository's **Actions** tab, pick a successful **Native (Slint) build** run and download the `takeout-studio-native-windows` artifact. GitHub requires you to be signed in to download artifacts.
 
+## Updates
+
+At startup the app asks `api.github.com` whether this repository has a newer release. It only tells you: nothing is downloaded or installed. You can turn the check off on the **About** page. It is the app's only network request.
+
 ## Using it
 
 1. **Import:** add or drop any mix of extracted Takeout folders and `.zip` / `.tgz` / `.tar.gz` archives. Each change starts a new scan.
@@ -65,7 +69,6 @@ If the destination holds a checkpoint from an export with the same settings, **R
 The port does not currently have:
 
 - macOS or Linux builds
-- the update checker
 - a theme switch (it follows the Windows light or dark setting)
 
 ## Building from source
