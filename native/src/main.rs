@@ -58,22 +58,27 @@ fn setup_exiftool() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The choice at a dropdown's index, clamped to the ones that exist.
+fn pick<T: Copy>(i: i32, choices: &[T]) -> T {
+    choices[(i.max(0) as usize).min(choices.len() - 1)]
+}
+
 fn decisions(app: &App) -> models::ReviewDecisions {
-    let pick = |i: i32, v: &[&str]| v[(i.max(0) as usize).min(v.len() - 1)].to_string();
+    use models::{AlbumMode, AmbiguousRule, DuplicateRule, MissingDateRule, OutputMode, SuspiciousDateRule, TimezoneMode};
     // A struct literal, so a wrong or missing field fails the build instead of crashing.
     models::ReviewDecisions {
-        missing_date_rule: pick(app.get_missing_rule(), &["parse_filename", "use_folder_year", "skip"]),
-        duplicate_rule: pick(app.get_duplicate_rule(), &["keep_first", "keep_all"]),
-        ambiguous_rule: pick(app.get_ambiguous_rule(), &["skip", "use_first_match"]),
-        output_mode: pick(app.get_output_mode(), &["preserve", "year_month", "flat"]),
-        album_mode: pick(app.get_album_mode(), &["keep_separate", "hardlink", "merge", "skip_albums"]),
+        missing_date_rule: pick(app.get_missing_rule(), &[MissingDateRule::ParseFilename, MissingDateRule::UseFolderYear, MissingDateRule::Skip, MissingDateRule::KeepAsIs]),
+        duplicate_rule: pick(app.get_duplicate_rule(), &[DuplicateRule::KeepFirst, DuplicateRule::KeepAll]),
+        ambiguous_rule: pick(app.get_ambiguous_rule(), &[AmbiguousRule::Skip, AmbiguousRule::UseFirstMatch]),
+        output_mode: pick(app.get_output_mode(), &[OutputMode::Preserve, OutputMode::YearMonth, OutputMode::Flat]),
+        album_mode: pick(app.get_album_mode(), &[AlbumMode::KeepSeparate, AlbumMode::Hardlink, AlbumMode::Merge, AlbumMode::SkipAlbums]),
         skip_trash: app.get_skip_trash(),
         write_favorites: app.get_favorites(),
         write_people_tags: app.get_people(),
         fix_wrong_extensions: app.get_fix_extensions(),
         skip_corrupted: app.get_skip_corrupted(),
-        suspicious_date_rule: pick(app.get_suspicious_rule(), &["keep_as_is", "fallback_filename", "write_anyway"]),
-        timezone_mode: pick(app.get_timezone_mode(), &["gps_then_local", "local", "utc"]),
+        suspicious_date_rule: pick(app.get_suspicious_rule(), &[SuspiciousDateRule::KeepAsIs, SuspiciousDateRule::FallbackFilename, SuspiciousDateRule::WriteAnyway]),
+        timezone_mode: pick(app.get_timezone_mode(), &[TimezoneMode::GpsThenLocal, TimezoneMode::Local, TimezoneMode::Utc]),
     }
 }
 
@@ -335,7 +340,7 @@ fn load_settings(app: &App) {
     let Ok(s) = serde_json::from_str::<Settings>(&text) else { return };
     // Clamped, so that a hand-edited file cannot select a choice that does not exist.
     let [missing, duplicate, ambiguous, mode, album, timezone, suspicious] = s.choices;
-    app.set_missing_rule(missing.clamp(0, 2));
+    app.set_missing_rule(missing.clamp(0, 3));
     app.set_duplicate_rule(duplicate.clamp(0, 1));
     app.set_ambiguous_rule(ambiguous.clamp(0, 1));
     app.set_output_mode(mode.clamp(0, 2));

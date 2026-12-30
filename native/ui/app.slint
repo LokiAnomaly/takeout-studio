@@ -256,7 +256,7 @@ export component App inherits Window {
             }
             Text { text: "Findings and metadata"; font-size: 18px; font-weight: 600; }
             Card {
-                Option { title: "Missing dates"; model: ["Read from filename", "Use folder year", "Skip"]; index <=> missing-rule; changed => { settings-changed(); } }
+                Option { title: "Missing dates"; model: ["Read from filename", "Use folder year", "Skip", "Keep as is"]; index <=> missing-rule; changed => { settings-changed(); } }
                 Option { title: "Duplicates"; model: ["Keep first", "Keep all"]; index <=> duplicate-rule; changed => { settings-changed(); } }
                 Option { title: "Ambiguous matches"; model: ["Skip", "Use first match"]; index <=> ambiguous-rule; changed => { settings-changed(); } }
                 Option { title: "Suspicious dates"; model: ["Keep as is", "Use filename or folder year", "Write anyway"]; index <=> suspicious-rule; changed => { settings-changed(); } }
