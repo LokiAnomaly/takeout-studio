@@ -1,3 +1,4 @@
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -12,6 +13,12 @@ const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/nuweshhh/takeout-studio/releases/latest";
 const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 250 * 1024 * 1024; // 250 MB hard cap
 const MAX_CHECKSUMS_BYTES: u64 = 256 * 1024; // 256 KB cap for SHA256SUMS.txt
+const MAX_SIGNATURE_BYTES: u64 = 4 * 1024; // 4 KB cap for SHA256SUMS.txt.sig
+
+/// 32-byte Ed25519 public key (64 hex chars) used to authenticate `SHA256SUMS.txt`.
+/// The corresponding private key lives only in GitHub Actions secret `RELEASE_SIGNING_KEY`.
+const RELEASE_SIGNING_PUBKEY_HEX: &str =
+    "f166a6a2176ea5f34b7f6271174157df633db1b22badfea52a8ba63fea4e0c32";
 
 #[derive(Deserialize)]
 struct GithubAsset {
@@ -43,6 +50,7 @@ pub struct VerifiedUpdate {
     pub asset_name: String,
     pub download_url: String,
     pub checksums_url: Option<String>,
+    pub signature_url: Option<String>,
 }
 
 #[derive(Default)]
@@ -58,6 +66,46 @@ pub(crate) fn is_trusted_download_url(url: &reqwest::Url) -> bool {
             "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
         )
     )
+}
+
+fn decode_hex_fixed<const N: usize>(hex_str: &str) -> Result<[u8; N], String> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() != N * 2 {
+        return Err(format!(
+            "Expected {} hex characters, got {}",
+            N * 2,
+            trimmed.len()
+        ));
+    }
+    let mut out = [0u8; N];
+    for (i, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let s = std::str::from_utf8(chunk).map_err(|_| "Invalid UTF-8 in hex string")?;
+        out[i] = u8::from_str_radix(s, 16).map_err(|_| "Invalid hex character")?;
+    }
+    Ok(out)
+}
+
+/// Verifies a hex-encoded 64-byte Ed25519 signature over the exact `SHA256SUMS.txt` bytes.
+pub(crate) fn verify_checksums_signature(
+    checksums_bytes: &[u8],
+    signature_hex: &str,
+    pubkey_hex: &str,
+) -> Result<(), String> {
+    let pubkey_bytes = decode_hex_fixed::<32>(pubkey_hex)
+        .map_err(|_| "Updater signing public key is not configured.".to_string())?;
+    let sig_bytes = decode_hex_fixed::<64>(signature_hex)
+        .map_err(|_| "Release signature file (SHA256SUMS.txt.sig) is malformed.".to_string())?;
+
+    let verifying_key = VerifyingKey::from_bytes(&pubkey_bytes)
+        .map_err(|_| "Invalid Ed25519 public key.".to_string())?;
+    let signature = Signature::from_bytes(&sig_bytes);
+
+    verifying_key
+        .verify_strict(checksums_bytes, &signature)
+        .map_err(|_| {
+            "Release signature verification failed. SHA256SUMS.txt may have been tampered with."
+                .to_string()
+        })
 }
 
 fn build_download_client() -> Result<reqwest::Client, String> {
@@ -141,10 +189,8 @@ fn select_platform_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
     }
 }
 
-fn select_checksums_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
-    assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+fn select_named_asset<'a>(assets: &'a [GithubAsset], name: &str) -> Option<&'a GithubAsset> {
+    assets.iter().find(|a| a.name.eq_ignore_ascii_case(name))
 }
 
 pub(crate) fn parse_expected_sha256(checksums_text: &str, asset_name: &str) -> Option<String> {
@@ -232,49 +278,71 @@ fn unique_download_paths(asset_name: &str) -> (PathBuf, PathBuf) {
     (part_path, final_path)
 }
 
-async fn fetch_expected_sha256(
+async fn fetch_bounded_bytes(
     client: &reqwest::Client,
-    checksums_url: &str,
-    asset_name: &str,
-) -> Result<String, String> {
-    let parsed = reqwest::Url::parse(checksums_url)
-        .map_err(|_| "Invalid checksums URL from release metadata.".to_string())?;
+    raw_url: &str,
+    label: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let parsed = reqwest::Url::parse(raw_url)
+        .map_err(|_| format!("Invalid {} URL from release metadata.", label))?;
     if !is_trusted_download_url(&parsed) {
-        return Err("Blocked untrusted checksums download host.".into());
+        return Err(format!("Blocked untrusted {} download host.", label));
     }
 
     let mut resp = client
         .get(parsed)
         .send()
         .await
-        .map_err(|e| format!("Failed to fetch SHA256SUMS.txt: {}", e))?
+        .map_err(|e| format!("Failed to fetch {}: {}", label, e))?
         .error_for_status()
-        .map_err(|e| format!("SHA256SUMS.txt returned error: {}", e))?;
+        .map_err(|e| format!("{} returned error: {}", label, e))?;
 
     if !is_trusted_download_url(resp.url()) {
-        return Err("Blocked redirect to untrusted host for SHA256SUMS.txt.".into());
+        return Err(format!("Blocked redirect to untrusted host for {}.", label));
     }
-    if resp
-        .content_length()
-        .is_some_and(|len| len > MAX_CHECKSUMS_BYTES)
-    {
-        return Err("SHA256SUMS.txt exceeds maximum allowed size.".into());
+    if resp.content_length().is_some_and(|len| len > max_bytes) {
+        return Err(format!("{} exceeds maximum allowed size.", label));
     }
 
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("Failed reading SHA256SUMS.txt: {}", e))?
+        .map_err(|e| format!("Failed reading {}: {}", label, e))?
     {
-        if (buf.len() + chunk.len()) as u64 > MAX_CHECKSUMS_BYTES {
-            return Err("SHA256SUMS.txt exceeds maximum allowed size.".into());
+        if (buf.len() + chunk.len()) as u64 > max_bytes {
+            return Err(format!("{} exceeds maximum allowed size.", label));
         }
         buf.extend_from_slice(&chunk);
     }
 
-    let text =
-        String::from_utf8(buf).map_err(|_| "SHA256SUMS.txt is not valid UTF-8.".to_string())?;
+    Ok(buf)
+}
+
+async fn fetch_authenticated_sha256(
+    client: &reqwest::Client,
+    checksums_url: &str,
+    signature_url: &str,
+    asset_name: &str,
+) -> Result<String, String> {
+    let checksums_bytes =
+        fetch_bounded_bytes(client, checksums_url, "SHA256SUMS.txt", MAX_CHECKSUMS_BYTES).await?;
+    let sig_bytes = fetch_bounded_bytes(
+        client,
+        signature_url,
+        "SHA256SUMS.txt.sig",
+        MAX_SIGNATURE_BYTES,
+    )
+    .await?;
+
+    let sig_text = String::from_utf8(sig_bytes)
+        .map_err(|_| "SHA256SUMS.txt.sig is not valid UTF-8.".to_string())?;
+
+    verify_checksums_signature(&checksums_bytes, &sig_text, RELEASE_SIGNING_PUBKEY_HEX)?;
+
+    let text = String::from_utf8(checksums_bytes)
+        .map_err(|_| "SHA256SUMS.txt is not valid UTF-8.".to_string())?;
 
     parse_expected_sha256(&text, asset_name).ok_or_else(|| {
         format!(
@@ -313,7 +381,13 @@ pub async fn check_for_update(state: State<'_, VerifiedUpdateState>) -> Result<U
 
     let has_update = latest_ver > current_ver;
     let selected_asset = select_platform_asset(&release.assets);
-    let checksums_url = select_checksums_asset(&release.assets).and_then(|a| {
+    let checksums_url = select_named_asset(&release.assets, "SHA256SUMS.txt").and_then(|a| {
+        reqwest::Url::parse(&a.browser_download_url)
+            .ok()
+            .filter(is_trusted_download_url)
+            .map(|_| a.browser_download_url.clone())
+    });
+    let signature_url = select_named_asset(&release.assets, "SHA256SUMS.txt.sig").and_then(|a| {
         reqwest::Url::parse(&a.browser_download_url)
             .ok()
             .filter(is_trusted_download_url)
@@ -330,6 +404,7 @@ pub async fn check_for_update(state: State<'_, VerifiedUpdateState>) -> Result<U
                 asset_name: asset.name.clone(),
                 download_url: asset.browser_download_url.clone(),
                 checksums_url,
+                signature_url,
             })
         })
     } else {
@@ -373,6 +448,11 @@ pub async fn install_update(
             .to_string()
     })?;
 
+    let signature_url = verified.signature_url.as_deref().ok_or_else(|| {
+        "Release is missing SHA256SUMS.txt.sig Ed25519 signature. Please download manually from GitHub Releases."
+            .to_string()
+    })?;
+
     let download_url = reqwest::Url::parse(&verified.download_url)
         .map_err(|_| "Invalid update download URL.".to_string())?;
     if !is_trusted_download_url(&download_url) {
@@ -381,9 +461,10 @@ pub async fn install_update(
 
     let client = build_download_client()?;
 
-    // 1. Fetch and parse expected SHA-256 digest from the official release's SHA256SUMS.txt
+    // 1. Fetch & cryptographically authenticate SHA256SUMS.txt via Ed25519 signature
     let expected_sha256 =
-        fetch_expected_sha256(&client, checksums_url, &verified.asset_name).await?;
+        fetch_authenticated_sha256(&client, checksums_url, signature_url, &verified.asset_name)
+            .await?;
 
     // 2. Stream the installer with a 250 MB size cap while hashing incrementally
     let mut resp = client

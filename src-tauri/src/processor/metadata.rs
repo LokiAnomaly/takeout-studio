@@ -1,6 +1,6 @@
 use crate::archive;
 use crate::dates;
-use crate::models::ReviewDecisions;
+use crate::models::{ReviewDecisions, SuspiciousDateRule};
 use crate::timezone::{self, ResolvedTimestamp};
 use serde::Deserialize;
 use std::path::Path;
@@ -117,16 +117,18 @@ fn resolve_sidecar_timestamp(
         .or_else(|| extract_raw_unix(&meta.creation_time))?;
 
     if dates::check_suspicious_unix_timestamp(secs).is_some() {
-        return match decisions.suspicious_date_rule.as_str() {
-            "write_anyway" => timezone::resolve_utc_timestamp(secs, gps, &decisions.timezone_mode),
-            "fallback_filename" => dates::parse_date_from_filename(logical_path)
+        return match decisions.suspicious_date_rule {
+            SuspiciousDateRule::WriteAnyway => {
+                timezone::resolve_utc_timestamp(secs, gps, decisions.timezone_mode.as_str())
+            }
+            SuspiciousDateRule::FallbackFilename => dates::parse_date_from_filename(logical_path)
                 .or_else(|| dates::parse_year_from_folder(logical_path))
                 .map(timezone::resolve_local_filename_timestamp),
-            _ => None,
+            SuspiciousDateRule::KeepAsIs => None,
         };
     }
 
-    timezone::resolve_utc_timestamp(secs, gps, &decisions.timezone_mode)
+    timezone::resolve_utc_timestamp(secs, gps, decisions.timezone_mode.as_str())
 }
 
 pub(crate) fn parse_sidecar_raw(

@@ -6,7 +6,53 @@ on:
       - "v*"
 
 jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libimage-exiftool-perl
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Check Rust formatting
+        working-directory: src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        working-directory: src-tauri
+        run: cargo test --verbose
+
   publish-tauri:
+    needs: verify
     permissions:
       contents: write
     strategy:
@@ -36,18 +82,23 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libimage-exiftool-perl
 
-      - name: Fetch pure-Perl ExifTool for macOS bundle
+      - name: Fetch pinned pure-Perl ExifTool for macOS bundle
         if: runner.os == 'macOS'
+        env:
+          EXIFTOOL_TAG: "13.25"
         run: |
-          git clone --depth 1 https://github.com/exiftool/exiftool.git /tmp/exiftool-src
+          set -euo pipefail
+          git clone --depth 1 --branch "$EXIFTOOL_TAG" https://github.com/exiftool/exiftool.git /tmp/exiftool-src
           mkdir -p src-tauri/resources/exiftool
           cp /tmp/exiftool-src/exiftool src-tauri/resources/exiftool/exiftool
           cp -R /tmp/exiftool-src/lib src-tauri/resources/exiftool/lib
           cp /tmp/exiftool-src/LICENSE src-tauri/resources/exiftool/LICENSE
           chmod +x src-tauri/resources/exiftool/exiftool
-          /usr/bin/perl src-tauri/resources/exiftool/exiftool -ver
+          ACTUAL_VER=$(/usr/bin/perl src-tauri/resources/exiftool/exiftool -ver)
+          echo "Bundled ExifTool version: $ACTUAL_VER"
+          test "$ACTUAL_VER" = "$EXIFTOOL_TAG"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -86,16 +137,15 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Generate and upload SHA256SUMS.txt
+      - name: Generate, sign, and upload SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           TAG_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
 
-          # GitHub's /releases/tags/{tag} endpoint ignores draft releases,
-          # so look up the draft release by tag_name from the releases list.
           RELEASE_JSON=$(gh api "repos/$REPO/releases" --jq "[.[] | select(.tag_name == \"$TAG_NAME\")][0]")
           RELEASE_ID=$(echo "$RELEASE_JSON" | jq -r '.id // empty')
 
@@ -107,8 +157,7 @@ jobs:
           mkdir -p release-assets
           cd release-assets
 
-          # Download every non-checksum asset from the draft release
-          echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name != "SHA256SUMS.txt") | "\(.id)\t\(.name)"' | while IFS=$'\t' read -r ASSET_ID ASSET_NAME; do
+          echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name != "SHA256SUMS.txt" and .name != "SHA256SUMS.txt.sig") | "\(.id)\t\(.name)"' | while IFS=$'\t' read -r ASSET_ID ASSET_NAME; do
             echo "Downloading $ASSET_NAME..."
             curl -fsSL \
               -H "Authorization: Bearer $GH_TOKEN" \
@@ -120,15 +169,36 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-          # Remove any previous SHA256SUMS.txt asset if re-running
           OLD_SUM_ID=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name == "SHA256SUMS.txt") | .id // empty')
           if [ -n "$OLD_SUM_ID" ]; then
             gh api -X DELETE "repos/$REPO/releases/assets/$OLD_SUM_ID"
           fi
 
-          # Upload SHA256SUMS.txt directly to the draft release
           curl -fsSL -X POST \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Content-Type: text/plain" \
             --data-binary @SHA256SUMS.txt \
             "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=SHA256SUMS.txt" > /dev/null
+
+          # Sign SHA256SUMS.txt with Ed25519 private key
+          if [ -n "${RELEASE_SIGNING_KEY:-}" ]; then
+            printf '%s\n' "$RELEASE_SIGNING_KEY" > /tmp/release-signing.pem
+            chmod 600 /tmp/release-signing.pem
+            openssl pkeyutl -sign -inkey /tmp/release-signing.pem -rawin -in SHA256SUMS.txt \
+              | od -An -tx1 | tr -d ' \n' > SHA256SUMS.txt.sig
+            rm -f /tmp/release-signing.pem
+
+            OLD_SIG_ID=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name == "SHA256SUMS.txt.sig") | .id // empty')
+            if [ -n "$OLD_SIG_ID" ]; then
+              gh api -X DELETE "repos/$REPO/releases/assets/$OLD_SIG_ID"
+            fi
+
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: text/plain" \
+              --data-binary @SHA256SUMS.txt.sig \
+              "https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets?name=SHA256SUMS.txt.sig" > /dev/null
+          else
+            echo "::error::RELEASE_SIGNING_KEY secret is not set; cannot sign SHA256SUMS.txt"
+            exit 1
+          fi

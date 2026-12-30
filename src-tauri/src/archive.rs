@@ -6,19 +6,28 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tar::Archive as TarArchive;
 use zip::ZipArchive;
 
 const IO_BUF_CAPACITY: usize = 256 * 1024;
-const MAX_PRELOADED_JSON_BYTES: u64 = 2 * 1024 * 1024; // 2 MB cap per JSON sidecar
+pub const MAX_JSON_SIDECAR_BYTES: u64 = 2 * 1024 * 1024; // 2 MB cap per JSON sidecar
 const MAX_TOTAL_PRELOADED_JSON_BYTES: u64 = 128 * 1024 * 1024; // 128 MB cumulative TGZ JSON budget
 const HEADER_AUDIT_BYTES: usize = 65_536;
+pub const TEMP_PART_PREFIX: &str = ".ts-part-";
+static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const PHOTO_EXTS: &[&str] = &[
-    "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff", "dng", "raw",
+    "jpg", "jpeg", "png", "heic", "heif", "webp", "avif", "jxl", "gif", "bmp", "tif", "tiff",
+    "dng", "raw", "cr2", "nef", "arw", "orf", "rw2", "mp",
 ];
 pub const VIDEO_EXTS: &[&str] = &[
     "mp4", "mov", "m4v", "mkv", "avi", "webm", "3gp", "mts", "wmv",
+];
+
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 pub fn is_ext(path: &Path, list: &[&str]) -> bool {
@@ -55,6 +64,72 @@ pub fn has_unsafe_path_chars(path: &Path) -> bool {
         .any(|c| matches!(c, '\r' | '\n' | '\0'))
 }
 
+/// Returns true if a relative archive path contains Windows drive/ADS colons (`:`)
+/// or reserved device names (`CON`, `NUL`, `COM1`, `LPT1`, etc.).
+pub fn has_unsafe_archive_component(path: &Path) -> bool {
+    for comp in path.components() {
+        let Component::Normal(os) = comp else {
+            return true;
+        };
+        let Some(s) = os.to_str() else {
+            return true;
+        };
+        if s.contains(':') || s.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+            return true;
+        }
+        let stem = s.split('.').next().unwrap_or(s).trim_end();
+        if WINDOWS_RESERVED_NAMES
+            .iter()
+            .any(|r| stem.eq_ignore_ascii_case(r))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Builds a short, same-directory temporary staging path (`.ts-part-<seq>.<ext>`)
+/// so near-255-byte filenames never overflow OS path limits while preserving the
+/// extension for ExifTool format detection.
+pub fn temp_part_path(dest: &Path) -> PathBuf {
+    let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ext = dest.extension().and_then(|e| e.to_str());
+    let part_name = match ext {
+        Some(e) if e.len() <= 10 => format!("{}{}.{}", TEMP_PART_PREFIX, seq, e),
+        _ => format!("{}{}.tmp", TEMP_PART_PREFIX, seq),
+    };
+    match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(part_name),
+        _ => PathBuf::from(part_name),
+    }
+}
+
+/// Copies a file to a same-directory `.ts-part-*` staging file, flushes, and atomically
+/// renames it to `dest`, deleting the staging file if any step fails.
+pub fn atomic_copy_file(src: &Path, dest: &Path) -> io::Result<()> {
+    let part = temp_part_path(dest);
+    let copy_res = (|| -> io::Result<()> {
+        let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, File::open(src)?);
+        let out = File::create(&part)?;
+        let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, out);
+        io::copy(&mut reader, &mut writer)?;
+        writer.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&part);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&part, dest) {
+        let _ = fs::remove_file(&part);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub enum EntrySource {
     Disk(PathBuf),
@@ -75,6 +150,8 @@ pub struct ArchiveEntry {
     /// Canonical logical path shared across multiple folders, ZIPs, and TGZs.
     pub logical_path: PathBuf,
     pub size: u64,
+    /// Index of the top-level user source (`paths[source_id]`) this entry came from.
+    pub source_id: usize,
     pub source: EntrySource,
     /// Precomputed full BLAKE3 hash populated during single-pass `.tgz`/`.tar.gz` reading.
     pub precomputed_hash: Option<[u8; 32]>,
@@ -94,7 +171,8 @@ pub struct CollectedSources {
     pub zip_count: usize,
     pub tgz_count: usize,
     pub source_mode: String,
-    pub preloaded_jsons: HashMap<PathBuf, String>,
+    /// Keyed by `(source_id, logical_path)` so sidecars from separate sources never overwrite each other.
+    pub preloaded_jsons: HashMap<(usize, PathBuf), String>,
     pub tgz_audits: HashMap<(PathBuf, usize), TgzMediaAudit>,
     pub scan_warnings: Vec<ScanWarning>,
 }
@@ -127,6 +205,34 @@ impl ArchiveEntry {
                     .unwrap_or("archive.tgz");
                 format!("{} :: {}", name, entry_name)
             }
+        }
+    }
+
+    /// Source-qualified identity distinguishing entries with identical logical paths
+    /// across separate source folders or archives.
+    pub fn unique_source_tag(&self) -> String {
+        match &self.source {
+            EntrySource::Disk(p) => p.to_string_lossy().replace('\\', "/"),
+            EntrySource::Zip {
+                zip_path,
+                entry_name,
+                entry_index,
+            } => format!(
+                "zip:{}#{}::{}",
+                zip_path.to_string_lossy().replace('\\', "/"),
+                entry_index,
+                entry_name
+            ),
+            EntrySource::Tgz {
+                tgz_path,
+                entry_name,
+                entry_index,
+            } => format!(
+                "tgz:{}#{}::{}",
+                tgz_path.to_string_lossy().replace('\\', "/"),
+                entry_index,
+                entry_name
+            ),
         }
     }
 
@@ -176,27 +282,53 @@ impl ArchiveEntry {
         }
     }
 
+    /// Reads a JSON sidecar up to `MAX_JSON_SIDECAR_BYTES` (2 MB) across Disk and ZIP sources.
     pub fn read_to_string(&self, cache: &mut ZipCache) -> io::Result<String> {
+        if self.size > MAX_JSON_SIDECAR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "JSON sidecar exceeds 2 MB safety limit ({} bytes)",
+                    self.size
+                ),
+            ));
+        }
+
+        let mut buf = Vec::new();
         match &self.source {
-            EntrySource::Disk(p) => fs::read_to_string(p),
+            EntrySource::Disk(p) => {
+                let file = File::open(p)?;
+                let limit = MAX_JSON_SIDECAR_BYTES + 1;
+                file.take(limit).read_to_end(&mut buf)?;
+            }
             EntrySource::Zip {
                 zip_path,
                 entry_index,
                 ..
             } => {
                 let archive = get_or_open_zip(cache, zip_path)?;
-                let mut entry = archive
+                let entry = archive
                     .by_index(*entry_index)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                let mut s = String::new();
-                entry.read_to_string(&mut s)?;
-                Ok(s)
+                let limit = MAX_JSON_SIDECAR_BYTES + 1;
+                entry.take(limit).read_to_end(&mut buf)?;
             }
-            EntrySource::Tgz { .. } => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "TGZ JSON sidecars are served from preloaded_jsons",
-            )),
+            EntrySource::Tgz { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "TGZ JSON sidecars are served from preloaded_jsons",
+                ));
+            }
         }
+
+        if buf.len() as u64 > MAX_JSON_SIDECAR_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JSON sidecar exceeds 2 MB safety limit",
+            ));
+        }
+
+        String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
     pub fn hash_full(&self, cache: &mut ZipCache) -> Option<[u8; 32]> {
@@ -240,8 +372,8 @@ impl ArchiveEntry {
         Some(*hasher.finalize().as_bytes())
     }
 
-    /// Single-pass buffered ZIP extraction: opens entry via `by_index`, reads header,
-    /// computes final destination via `prepare_dest`, writes header + stream to a 256 KB `BufWriter`.
+    /// Single-pass atomic ZIP extraction: writes to a `.ts-part-*` staging file,
+    /// flushes, and atomically renames to `dest` on success (removing `.ts-part-*` on error).
     pub fn stream_zip_with_header<F>(
         &self,
         header_bytes: usize,
@@ -282,11 +414,26 @@ impl ArchiveEntry {
                 }
 
                 let dest = prepare_dest(&header)?;
-                let out_file = File::create(&dest)?;
-                let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, out_file);
-                writer.write_all(&header)?;
-                io::copy(&mut entry, &mut writer)?;
-                writer.flush()?;
+                let part = temp_part_path(&dest);
+
+                let write_res = (|| -> io::Result<()> {
+                    let out_file = File::create(&part)?;
+                    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, out_file);
+                    writer.write_all(&header)?;
+                    io::copy(&mut entry, &mut writer)?;
+                    writer.flush()?;
+                    Ok(())
+                })();
+
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&part);
+                    return Err(err);
+                }
+
+                if let Err(err) = fs::rename(&part, &dest) {
+                    let _ = fs::remove_file(&part);
+                    return Err(err);
+                }
 
                 Ok((dest, header))
             }
@@ -298,8 +445,8 @@ impl ArchiveEntry {
     }
 }
 
-/// Streams a single already-open `tar::Entry` to disk using a 256 KB `BufWriter`
-/// while returning `(dest, header)`.
+/// Streams a single already-open `tar::Entry` to a `.ts-part-*` staging file,
+/// flushes, and atomically renames to `dest` on success (removing `.ts-part-*` on error).
 pub fn stream_tar_entry_with_header<R: Read, F>(
     entry: &mut tar::Entry<'_, R>,
     entry_size: u64,
@@ -329,11 +476,26 @@ where
     }
 
     let dest = prepare_dest(&header)?;
-    let out_file = File::create(&dest)?;
-    let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, out_file);
-    writer.write_all(&header)?;
-    io::copy(entry, &mut writer)?;
-    writer.flush()?;
+    let part = temp_part_path(&dest);
+
+    let write_res = (|| -> io::Result<()> {
+        let out_file = File::create(&part)?;
+        let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, out_file);
+        writer.write_all(&header)?;
+        io::copy(entry, &mut writer)?;
+        writer.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&part);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&part, &dest) {
+        let _ = fs::remove_file(&part);
+        return Err(err);
+    }
 
     Ok((dest, header))
 }
@@ -389,8 +551,8 @@ pub fn is_tgz_file(path: &Path) -> bool {
     lower.ends_with(".tgz") || lower.ends_with(".tar.gz")
 }
 
-/// Guards against Tar Slip (`..`, absolute roots, Windows prefixes) and control characters
-/// (`\r`, `\n`, `\0`) identically to `zip::enclosed_name` + boundary hardening.
+/// Guards against Tar Slip (`..`, absolute roots, Windows prefixes), control characters
+/// (`\r`, `\n`, `\0`), drive colons (`:`), and Windows reserved device names.
 pub fn sanitize_tar_path(raw: &Path) -> Option<PathBuf> {
     if has_unsafe_path_chars(raw) {
         return None;
@@ -403,7 +565,7 @@ pub fn sanitize_tar_path(raw: &Path) -> Option<PathBuf> {
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
         }
     }
-    if clean.as_os_str().is_empty() {
+    if clean.as_os_str().is_empty() || has_unsafe_archive_component(&clean) {
         None
     } else {
         Some(clean)
@@ -526,10 +688,7 @@ pub fn format_source_label(
 }
 
 /// Collects all entries across one or more folders, `.zip`, and/or `.tgz`/`.tar.gz` archives.
-/// `.tgz` files are streamed once sequentially during collection to capture JSON sidecars
-/// (within a 128 MB total memory budget), media audits (when `compute_audits` is true),
-/// and full BLAKE3 hashes (when `compute_tgz_hashes` is true).
-/// Unreadable folder or archive entries are recorded in `scan_warnings` rather than silently omitted.
+/// Unreadable or unsafe folder/archive entries are recorded in `scan_warnings` rather than silently omitted.
 pub fn collect_sources(
     paths: &[String],
     compute_audits: bool,
@@ -540,7 +699,7 @@ pub fn collect_sources(
     }
 
     let mut entries: Vec<ArchiveEntry> = Vec::new();
-    let mut preloaded_jsons: HashMap<PathBuf, String> = HashMap::new();
+    let mut preloaded_jsons: HashMap<(usize, PathBuf), String> = HashMap::new();
     let mut preloaded_json_bytes: u64 = 0;
     let mut json_budget_warned = false;
     let mut tgz_audits: HashMap<(PathBuf, usize), TgzMediaAudit> = HashMap::new();
@@ -550,7 +709,7 @@ pub fn collect_sources(
     let mut zip_count = 0usize;
     let mut tgz_count = 0usize;
 
-    for raw in paths {
+    for (source_id, raw) in paths.iter().enumerate() {
         let path = Path::new(raw);
         if !path.exists() {
             return Err(format!("Source path does not exist: {}", raw));
@@ -571,6 +730,14 @@ pub fn collect_sources(
                         continue;
                     }
                 };
+                if entry.file_type().is_symlink() {
+                    scan_warnings.push(ScanWarning {
+                        source: raw.clone(),
+                        entry: Some(entry.path().to_string_lossy().into_owned()),
+                        reason: "Skipped symbolic link in source directory".into(),
+                    });
+                    continue;
+                }
                 if !entry.file_type().is_file() {
                     continue;
                 }
@@ -597,6 +764,7 @@ pub fn collect_sources(
                 entries.push(ArchiveEntry {
                     logical_path,
                     size,
+                    source_id,
                     source: EntrySource::Disk(full_path),
                     precomputed_hash: None,
                 });
@@ -625,13 +793,35 @@ pub fn collect_sources(
                 }
                 let entry_name = zf.name().to_string();
                 if entry_name.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+                    scan_warnings.push(ScanWarning {
+                        source: raw.clone(),
+                        entry: Some(format!("ZIP entry #{}", i)),
+                        reason: "Skipped ZIP entry containing unsafe control characters".into(),
+                    });
                     continue;
                 }
                 let safe_rel = match zf.enclosed_name() {
                     Some(p) => p,
-                    None => continue,
+                    None => {
+                        scan_warnings.push(ScanWarning {
+                            source: raw.clone(),
+                            entry: Some(entry_name),
+                            reason: "Skipped ZIP entry with unsafe path traversal".into(),
+                        });
+                        continue;
+                    }
                 };
-                if has_unsafe_path_chars(&safe_rel) || is_macos_metadata_artifact(&safe_rel) {
+                if is_macos_metadata_artifact(&safe_rel) {
+                    continue;
+                }
+                if has_unsafe_path_chars(&safe_rel) || has_unsafe_archive_component(&safe_rel) {
+                    scan_warnings.push(ScanWarning {
+                        source: raw.clone(),
+                        entry: Some(entry_name),
+                        reason:
+                            "Skipped ZIP entry with unsafe path component (colon or reserved name)"
+                                .into(),
+                    });
                     continue;
                 }
                 let logical_path = normalize_logical_path(&safe_rel, None);
@@ -639,6 +829,7 @@ pub fn collect_sources(
                 entries.push(ArchiveEntry {
                     logical_path,
                     size,
+                    source_id,
                     source: EntrySource::Zip {
                         zip_path: path.to_path_buf(),
                         entry_name,
@@ -679,6 +870,11 @@ pub fn collect_sources(
                     }
                 };
                 let Some(safe_rel) = sanitize_tar_path(&raw_path) else {
+                    scan_warnings.push(ScanWarning {
+                        source: raw.clone(),
+                        entry: Some(raw_path.to_string_lossy().into_owned()),
+                        reason: "Skipped TGZ entry with unsafe path component (traversal, colon, or reserved name)".into(),
+                    });
                     continue;
                 };
                 if is_macos_metadata_artifact(&safe_rel) {
@@ -691,7 +887,7 @@ pub fn collect_sources(
                 let mut precomputed_hash: Option<[u8; 32]> = None;
 
                 if is_json_path(&logical_path) {
-                    if size > MAX_PRELOADED_JSON_BYTES {
+                    if size > MAX_JSON_SIDECAR_BYTES {
                         scan_warnings.push(ScanWarning {
                             source: raw.clone(),
                             entry: Some(entry_name.clone()),
@@ -717,7 +913,7 @@ pub fn collect_sources(
                             Ok(_) => {
                                 preloaded_json_bytes =
                                     preloaded_json_bytes.saturating_add(text.len() as u64);
-                                preloaded_jsons.insert(logical_path.clone(), text);
+                                preloaded_jsons.insert((source_id, logical_path.clone()), text);
                             }
                             Err(err) => {
                                 scan_warnings.push(ScanWarning {
@@ -818,6 +1014,7 @@ pub fn collect_sources(
                 entries.push(ArchiveEntry {
                     logical_path,
                     size,
+                    source_id,
                     source: EntrySource::Tgz {
                         tgz_path: path.to_path_buf(),
                         entry_name,
@@ -862,7 +1059,10 @@ pub fn detect_wrong_extension(logical_path: &Path, header: &[u8]) -> Option<&'st
         .and_then(|e| e.to_str())?
         .to_ascii_lowercase();
 
-    if matches!(declared.as_str(), "dng" | "raw" | "cr2" | "nef" | "arw") {
+    if matches!(
+        declared.as_str(),
+        "dng" | "raw" | "cr2" | "nef" | "arw" | "orf" | "rw2" | "mp"
+    ) {
         return None;
     }
 

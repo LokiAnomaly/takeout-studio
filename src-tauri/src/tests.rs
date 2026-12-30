@@ -2,7 +2,10 @@ use crate::archive;
 use crate::checkpoint::{self, CheckpointWriter};
 use crate::dates;
 use crate::matcher::{self, DetailedMatch};
-use crate::models::{ProcessProgress, ReviewDecisions};
+use crate::models::{
+    AlbumMode, AmbiguousRule, DuplicateRule, MissingDateRule, OutputMode, ProcessProgress,
+    ReviewDecisions, SuspiciousDateRule, TimezoneMode,
+};
 use crate::processor::{self, CancelToken, ExportCancelState, ProgressSink};
 use crate::scanner;
 use crate::timezone;
@@ -106,18 +109,18 @@ fn append_tar_bytes<W: Write>(tar: &mut TarBuilder<W>, path: &str, data: &[u8]) 
 
 fn default_test_decisions() -> ReviewDecisions {
     ReviewDecisions {
-        missing_date_rule: "parse_filename".into(),
-        duplicate_rule: "keep_first".into(),
-        ambiguous_rule: "skip".into(),
+        missing_date_rule: MissingDateRule::ParseFilename,
+        duplicate_rule: DuplicateRule::KeepFirst,
+        ambiguous_rule: AmbiguousRule::Skip,
         skip_trash: true,
         write_favorites: true,
         write_people_tags: true,
-        output_mode: "year_month".into(),
-        album_mode: "hardlink".into(),
+        output_mode: OutputMode::YearMonth,
+        album_mode: AlbumMode::Hardlink,
         fix_wrong_extensions: true,
         skip_corrupted: true,
-        suspicious_date_rule: "keep_as_is".into(),
-        timezone_mode: "gps_then_local".into(),
+        suspicious_date_rule: SuspiciousDateRule::KeepAsIs,
+        timezone_mode: TimezoneMode::GpsThenLocal,
     }
 }
 
@@ -493,7 +496,7 @@ fn checkpoint_recovers_from_truncated_crash_line_size_mismatch_and_config_change
 
     let decisions = default_test_decisions();
 
-    let hash = checkpoint::compute_config_hash(&decisions);
+    let hash = checkpoint::compute_config_hash(&decisions, &[]);
     {
         let writer = CheckpointWriter::open_with_seed(&temp_dir, &hash, &[]).unwrap();
         writer
@@ -526,14 +529,14 @@ fn checkpoint_recovers_from_truncated_crash_line_size_mismatch_and_config_change
     fs::write(&truncated_later, b"cut").unwrap();
 
     // Only IMG_01.jpg should survive validation (IMG_02 missing, IMG_03 size changed)
-    let info = checkpoint::inspect_checkpoint(&temp_dir, Some(&decisions)).unwrap();
+    let info = checkpoint::inspect_checkpoint(&temp_dir, &[], Some(&decisions)).unwrap();
     assert_eq!(info.completed_count, 1);
     assert!(info.config_matches);
 
     // Changing output_mode should flag config_matches = false
     let mut changed = decisions.clone();
-    changed.output_mode = "flat".into();
-    let info_changed = checkpoint::inspect_checkpoint(&temp_dir, Some(&changed)).unwrap();
+    changed.output_mode = OutputMode::Flat;
+    let info_changed = checkpoint::inspect_checkpoint(&temp_dir, &[], Some(&changed)).unwrap();
     assert!(!info_changed.config_matches);
 
     checkpoint::remove_checkpoint(&temp_dir);
@@ -878,7 +881,7 @@ fn e2e_cancel_and_checkpoint_resume_completes_without_duplicates() {
 
     let sources = vec![src_dir.to_string_lossy().into_owned()];
     let mut decisions = default_test_decisions();
-    decisions.timezone_mode = "utc".into();
+    decisions.timezone_mode = TimezoneMode::Utc;
 
     // 1. Verify mid-pipeline cancellation exits cleanly with cancelled = true
     let cancel_token = CancelToken::new();
@@ -900,13 +903,15 @@ fn e2e_cancel_and_checkpoint_resume_completes_without_duplicates() {
     let _ = fs::remove_dir_all(&out_dir);
     fs::create_dir_all(out_dir.join("2023/11")).unwrap();
 
-    let config_hash = checkpoint::compute_config_hash(&decisions);
+    let config_hash = checkpoint::compute_config_hash(&decisions, &sources);
     {
         let writer = CheckpointWriter::open_with_seed(&out_dir, &config_hash, &[]).unwrap();
         for (name, size, bytes) in &file_sizes[0..2] {
             let dest = out_dir.join("2023/11").join(name);
             fs::write(&dest, bytes).unwrap();
+            let src_tag = photos_dir.join(name).to_string_lossy().replace('\\', "/");
             let key = checkpoint::entry_key(
+                &src_tag,
                 &PathBuf::from("Takeout/Google Photos/Photos from 2023").join(name),
                 *size,
             );
@@ -973,9 +978,9 @@ fn checkpoint_rejects_traversal_and_absolute_paths() {
     fs::write(&outside_file, b"secret").unwrap();
 
     let decisions = default_test_decisions();
-    let hash = checkpoint::compute_config_hash(&decisions);
+    let hash = checkpoint::compute_config_hash(&decisions, &[]);
     let ckpt_content = format!(
-        "{{\"type\":\"header\",\"version\":1,\"config_hash\":\"{}\",\"created_unix\":1700000000}}\n\
+        "{{\"type\":\"header\",\"version\":2,\"config_hash\":\"{}\",\"created_unix\":1700000000}}\n\
          {{\"type\":\"done\",\"key\":\"Takeout/outside.jpg::6\",\"dest_rel\":\"../outside.jpg\",\"dest_size\":6,\"metadata_written\":true,\"hardlinks\":0}}\n",
         hash
     );
@@ -1008,12 +1013,18 @@ fn e2e_resume_rejects_mismatched_config_hash() {
     )
     .unwrap();
 
+    let sources = vec![src_dir.to_string_lossy().into_owned()];
     let original_decisions = default_test_decisions();
-    let original_hash = checkpoint::compute_config_hash(&original_decisions);
+    let original_hash = checkpoint::compute_config_hash(&original_decisions, &sources);
     {
         let dest = out_dir.join("2023/11/IMG_01.jpg");
         fs::write(&dest, &bytes).unwrap();
+        let src_tag = photos_dir
+            .join("IMG_01.jpg")
+            .to_string_lossy()
+            .replace('\\', "/");
         let key = checkpoint::entry_key(
+            &src_tag,
             Path::new("Takeout/Google Photos/Photos from 2023/IMG_01.jpg"),
             bytes.len() as u64,
         );
@@ -1024,8 +1035,7 @@ fn e2e_resume_rejects_mismatched_config_hash() {
 
     // Attempt to resume with a different output_mode -> backend must reject
     let mut changed = original_decisions;
-    changed.output_mode = "flat".into();
-    let sources = vec![src_dir.to_string_lossy().into_owned()];
+    changed.output_mode = OutputMode::Flat;
     let sink = RecordingSink::new();
     let cancel = CancelToken::new();
 
@@ -1064,8 +1074,8 @@ fn e2e_preserves_existing_camera_exif_when_sidecar_is_missing() {
 
     let sources = vec![src_dir.to_string_lossy().into_owned()];
     let mut decisions = default_test_decisions();
-    decisions.missing_date_rule = "parse_filename".into();
-    decisions.output_mode = "year_month".into();
+    decisions.missing_date_rule = MissingDateRule::ParseFilename;
+    decisions.output_mode = OutputMode::YearMonth;
 
     let sink = RecordingSink::new();
     let cancel = CancelToken::new();
@@ -1127,21 +1137,22 @@ fn stamps_macos_creation_and_modification_timestamps() {
 }
 
 #[test]
-fn review_decisions_validates_known_values_and_rejects_invalid_strings() {
-    let valid = default_test_decisions();
-    assert!(valid.validate().is_ok());
+fn review_decisions_serde_accepts_valid_enums_and_rejects_invalid_strings() {
+    let valid_json = r#"{
+        "missingDateRule": "parse_filename",
+        "duplicateRule": "keep_first",
+        "ambiguousRule": "skip",
+        "outputMode": "year_month",
+        "albumMode": "hardlink",
+        "suspiciousDateRule": "keep_as_is",
+        "timezoneMode": "gps_then_local"
+    }"#;
+    let parsed: ReviewDecisions = serde_json::from_str(valid_json).unwrap();
+    assert_eq!(parsed.output_mode, OutputMode::YearMonth);
+    assert_eq!(parsed.album_mode, AlbumMode::Hardlink);
 
-    let mut bad_output = valid.clone();
-    bad_output.output_mode = "invalid_layout".into();
-    assert!(bad_output.validate().is_err());
-
-    let mut bad_tz = valid.clone();
-    bad_tz.timezone_mode = "mars_time".into();
-    assert!(bad_tz.validate().is_err());
-
-    let mut bad_album = valid;
-    bad_album.album_mode = "symlink".into();
-    assert!(bad_album.validate().is_err());
+    let invalid_json = valid_json.replace("year_month", "invalid_layout");
+    assert!(serde_json::from_str::<ReviewDecisions>(&invalid_json).is_err());
 }
 
 #[test]
@@ -1176,7 +1187,7 @@ fn checkpoint_requires_dest_size_and_fails_on_missing_file() {
     fs::create_dir_all(&temp_dir).unwrap();
 
     let decisions = default_test_decisions();
-    let hash = checkpoint::compute_config_hash(&decisions);
+    let hash = checkpoint::compute_config_hash(&decisions, &[]);
     let writer = CheckpointWriter::open_with_seed(&temp_dir, &hash, &[]).unwrap();
 
     // Recording a non-existent destination must return an error instead of writing dest_size: null
@@ -1192,7 +1203,7 @@ fn checkpoint_requires_dest_size_and_fails_on_missing_file() {
     let existing = temp_dir.join("real.jpg");
     fs::write(&existing, b"hello").unwrap();
     let ckpt_content = format!(
-        "{{\"type\":\"header\",\"version\":1,\"config_hash\":\"{}\",\"created_unix\":1700000000}}\n\
+        "{{\"type\":\"header\",\"version\":2,\"config_hash\":\"{}\",\"created_unix\":1700000000}}\n\
          {{\"type\":\"done\",\"key\":\"Takeout/real.jpg::5\",\"dest_rel\":\"real.jpg\",\"metadata_written\":true,\"hardlinks\":0}}\n",
         hash
     );
@@ -1230,7 +1241,7 @@ fn e2e_surfaces_album_link_failure_and_does_not_checkpoint_incomplete_job() {
 
     let sources = vec![src_dir.to_string_lossy().into_owned()];
     let mut decisions = default_test_decisions();
-    decisions.timezone_mode = "utc".into();
+    decisions.timezone_mode = TimezoneMode::Utc;
 
     let sink = RecordingSink::new();
     let cancel = CancelToken::new();
@@ -1251,8 +1262,12 @@ fn e2e_surfaces_album_link_failure_and_does_not_checkpoint_incomplete_job() {
         !report.errors.is_empty(),
         "Album link creation failure must be surfaced in report.errors"
     );
-    // Incomplete job must NOT be checkpointed as completed
-    assert!(checkpoint::load_valid_checkpoint(&out_dir).is_none());
+
+    // Incomplete job is retained as a partial checkpoint for in-place retry (not completed)
+    let ckpt = checkpoint::inspect_checkpoint(&out_dir, &sources, Some(&decisions))
+        .expect("Partial checkpoint should be retained for in-place retry");
+    assert_eq!(ckpt.completed_count, 0);
+    assert_eq!(ckpt.partial_count, 1);
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
@@ -1281,7 +1296,7 @@ fn e2e_surfaces_exiftool_failure_and_does_not_checkpoint_failed_file() {
 
     let sources = vec![src_dir.to_string_lossy().into_owned()];
     let mut decisions = default_test_decisions();
-    decisions.timezone_mode = "utc".into();
+    decisions.timezone_mode = TimezoneMode::Utc;
 
     let preflight =
         processor::check_preflight(None, &sources, &out_dir.to_string_lossy(), Some(&decisions));
@@ -1306,9 +1321,269 @@ fn e2e_surfaces_exiftool_failure_and_does_not_checkpoint_failed_file() {
             !report.errors.is_empty(),
             "ExifTool failure on corrupted JPEG must be surfaced in report.errors"
         );
-        // Failed metadata job must NOT be checkpointed as completed
-        assert!(checkpoint::load_valid_checkpoint(&out_dir).is_none());
+
+        // Failed metadata job is retained as a partial checkpoint for in-place retry (not completed)
+        let ckpt = checkpoint::inspect_checkpoint(&out_dir, &sources, Some(&decisions))
+            .expect("Partial checkpoint should be retained for in-place retry");
+        assert_eq!(ckpt.completed_count, 0);
+        assert_eq!(ckpt.partial_count, 1);
     }
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn c1_skip_albums_and_dedup_never_drops_timeline_copy_in_either_order() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("takeout_studio_c1_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    let photo = valid_jpeg_bytes(61);
+    let src_album = temp_dir.join("Src_Album_First");
+    let src_year = temp_dir.join("Src_Year_Second");
+    let album_dir = src_album.join("Takeout/Google Photos/Holiday");
+    let year_dir = src_year.join("Takeout/Google Photos/Photos from 2020");
+    fs::create_dir_all(&album_dir).unwrap();
+    fs::create_dir_all(&year_dir).unwrap();
+
+    fs::write(album_dir.join("IMG_10.jpg"), &photo).unwrap();
+    fs::write(year_dir.join("IMG_10.jpg"), &photo).unwrap();
+    fs::write(
+        year_dir.join("IMG_10.jpg.supplemental-metadata.json"),
+        br#"{"photoTakenTime":{"timestamp":"1700000000"}}"#,
+    )
+    .unwrap();
+
+    let mut decisions = default_test_decisions();
+    decisions.album_mode = AlbumMode::SkipAlbums;
+    decisions.duplicate_rule = DuplicateRule::KeepFirst;
+    decisions.timezone_mode = TimezoneMode::Utc;
+
+    // Test both source orderings: album-first and year-first
+    for (idx, sources) in [
+        vec![
+            src_album.to_string_lossy().into_owned(),
+            src_year.to_string_lossy().into_owned(),
+        ],
+        vec![
+            src_year.to_string_lossy().into_owned(),
+            src_album.to_string_lossy().into_owned(),
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out_dir = temp_dir.join(format!("out_{}", idx));
+        let sink = RecordingSink::new();
+        let cancel = CancelToken::new();
+        let report = processor::run_export_with_sink(
+            None,
+            &sink,
+            &cancel,
+            &sources,
+            &out_dir.to_string_lossy(),
+            &decisions,
+            false,
+        )
+        .expect("Export should succeed");
+
+        assert_eq!(
+            report.exported_count, 1,
+            "Timeline copy must survive skip_albums + keep_first in order {}",
+            idx
+        );
+        assert!(out_dir.join("2023/11/IMG_10.jpg").is_file());
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn h1_keep_separate_with_keep_first_preserves_album_copy() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("takeout_studio_h1_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    let src_dir = temp_dir.join("Takeout_Src");
+    let year_dir = src_dir.join("Takeout/Google Photos/Photos from 2023");
+    let album_dir = src_dir.join("Takeout/Google Photos/Vacation");
+    let out_dir = temp_dir.join("Out");
+    fs::create_dir_all(&year_dir).unwrap();
+    fs::create_dir_all(&album_dir).unwrap();
+
+    let photo = valid_jpeg_bytes(62);
+    // Exact duplicate inside the same folder (should dedup) + album copy (must be preserved)
+    fs::write(year_dir.join("IMG_A.jpg"), &photo).unwrap();
+    fs::write(year_dir.join("IMG_A_dup.jpg"), &photo).unwrap();
+    fs::write(
+        year_dir.join("IMG_A.jpg.supplemental-metadata.json"),
+        br#"{"photoTakenTime":{"timestamp":"1700000000"}}"#,
+    )
+    .unwrap();
+    fs::write(album_dir.join("IMG_A.jpg"), &photo).unwrap();
+
+    let sources = vec![src_dir.to_string_lossy().into_owned()];
+    let mut decisions = default_test_decisions();
+    decisions.album_mode = AlbumMode::KeepSeparate;
+    decisions.duplicate_rule = DuplicateRule::KeepFirst;
+    decisions.output_mode = OutputMode::YearMonth;
+    decisions.timezone_mode = TimezoneMode::Utc;
+
+    let sink = RecordingSink::new();
+    let cancel = CancelToken::new();
+    let report = processor::run_export_with_sink(
+        None,
+        &sink,
+        &cancel,
+        &sources,
+        &out_dir.to_string_lossy(),
+        &decisions,
+        false,
+    )
+    .expect("Export should succeed");
+
+    assert_eq!(report.exported_count, 2);
+    assert_eq!(report.skipped_count, 1);
+    assert!(out_dir.join("2023/11/IMG_A.jpg").is_file());
+    assert!(out_dir.join("Albums/Vacation/IMG_A.jpg").is_file());
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn h3_retry_after_album_failure_reuses_primary_file_without_duplicates() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("takeout_studio_h3_retry_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    let src_dir = temp_dir.join("Takeout_Src");
+    let photos_dir = src_dir.join("Takeout/Google Photos/Photos from 2023");
+    let album_src = src_dir.join("Takeout/Google Photos/Trip");
+    let out_dir = temp_dir.join("Out");
+    fs::create_dir_all(&photos_dir).unwrap();
+    fs::create_dir_all(&album_src).unwrap();
+    fs::create_dir_all(out_dir.join("Albums")).unwrap();
+
+    // Block album directory on first run
+    let blocker = out_dir.join("Albums/Trip");
+    fs::write(&blocker, b"block").unwrap();
+
+    let photo = valid_jpeg_bytes(63);
+    fs::write(photos_dir.join("IMG_R.jpg"), &photo).unwrap();
+    fs::write(
+        photos_dir.join("IMG_R.jpg.supplemental-metadata.json"),
+        br#"{"photoTakenTime":{"timestamp":"1700000000"}}"#,
+    )
+    .unwrap();
+    fs::write(album_src.join("IMG_R.jpg"), &photo).unwrap();
+
+    let sources = vec![src_dir.to_string_lossy().into_owned()];
+    let mut decisions = default_test_decisions();
+    decisions.timezone_mode = TimezoneMode::Utc;
+
+    let sink = RecordingSink::new();
+    let cancel = CancelToken::new();
+    let first = processor::run_export_with_sink(
+        None,
+        &sink,
+        &cancel,
+        &sources,
+        &out_dir.to_string_lossy(),
+        &decisions,
+        false,
+    )
+    .unwrap();
+    assert!(!first.errors.is_empty());
+    assert!(out_dir.join("2023/11/IMG_R.jpg").is_file());
+
+    // Remove blocker and retry with resume = true
+    fs::remove_file(&blocker).unwrap();
+    let retry_sink = RecordingSink::new();
+    let retry_cancel = CancelToken::new();
+    let second = processor::run_export_with_sink(
+        None,
+        &retry_sink,
+        &retry_cancel,
+        &sources,
+        &out_dir.to_string_lossy(),
+        &decisions,
+        true,
+    )
+    .unwrap();
+
+    assert!(
+        second.errors.is_empty(),
+        "Retry errors: {:?}",
+        second.errors
+    );
+    assert_eq!(second.hardlinks_created, 1);
+    assert!(out_dir.join("2023/11/IMG_R.jpg").is_file());
+    assert!(
+        !out_dir.join("2023/11/IMG_R_1.jpg").exists(),
+        "Retry must NOT create _1 duplicate"
+    );
+    assert!(out_dir.join("Albums/Trip/IMG_R.jpg").is_file());
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn s4_blocks_windows_drive_colons_and_reserved_device_names() {
+    assert!(archive::has_unsafe_archive_component(Path::new(
+        "Takeout/C:/evil.jpg"
+    )));
+    assert!(archive::has_unsafe_archive_component(Path::new(
+        "Takeout/CON.jpg"
+    )));
+    assert!(archive::has_unsafe_archive_component(Path::new(
+        "Takeout/NUL"
+    )));
+    assert!(archive::sanitize_tar_path(Path::new("Takeout/C:/evil.jpg")).is_none());
+    assert!(archive::sanitize_tar_path(Path::new("Takeout/COM1.txt")).is_none());
+    assert!(archive::sanitize_tar_path(Path::new("Takeout/Google Photos/IMG_1.jpg")).is_some());
+}
+
+#[test]
+fn m4_long_prefix_matcher_does_not_cross_match_unrelated_long_filenames() {
+    let dir = PathBuf::from("Takeout/Google Photos/Photos from 2024");
+    let mut jsons = HashSet::new();
+    let other_json =
+        dir.join("very_long_shared_prefix_for_google_takeout_0001_different_ending.jpg.json");
+    jsons.insert(other_json);
+    let index = matcher::build_json_index(&jsons);
+
+    let media = dir.join("very_long_shared_prefix_for_google_takeout_0001_actual_photo.jpg");
+    assert_eq!(
+        matcher::match_sidecar_detailed(&media, &jsons, &index),
+        DetailedMatch::Missing
+    );
+}
+
+#[test]
+fn updater_verifies_ed25519_signature_and_rejects_tampering() {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+    let pubkey_hex: String = signing_key
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
+
+    let payload =
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Takeout_Studio.exe\n";
+    let sig_hex: String = signing_key
+        .sign(payload)
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
+
+    assert!(updater::verify_checksums_signature(payload, &sig_hex, &pubkey_hex).is_ok());
+
+    let tampered =
+        b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  Takeout_Studio.exe\n";
+    assert!(updater::verify_checksums_signature(tampered, &sig_hex, &pubkey_hex).is_err());
+    assert!(updater::verify_checksums_signature(payload, "deadbeef", &pubkey_hex).is_err());
 }

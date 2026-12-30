@@ -83,6 +83,16 @@ fn take_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
+fn sort_candidates(candidates: &mut [PathBuf]) {
+    candidates.sort_by(|a, b| {
+        a.as_os_str().len().cmp(&b.as_os_str().len()).then_with(|| {
+            a.to_string_lossy()
+                .to_lowercase()
+                .cmp(&b.to_string_lossy().to_lowercase())
+        })
+    });
+}
+
 /// Checks if a suffix between `<media_name>.` and `.json` is a valid truncation of `supplemental-metadata`
 /// (e.g., `supplemental-metadata`, `supplemental-metada`, `supplemental-met`, `suppl`, `s`).
 fn is_supplemental_truncation(middle: &str) -> bool {
@@ -119,13 +129,8 @@ pub fn match_sidecar(
     }
 }
 
-/// Multi-pass fuzzy matcher returning either a unique match, sorted ambiguous candidates, or Missing:
-/// 1. Exact `<file>.json` or `<file>.supplemental-metadata.json`
-/// 2. Any mid-word `.supplemental-metadata` truncation (`.suppl.json`, `.supplemental-met.json`, etc.)
-///    and UTF-8-safe 46-char stem truncation
-/// 3. Duplicate `(N)` counter swap (both plain and `.supplemental-metadata(N).json` variants)
-/// 4. Localized `-edited` / `-EFFECTS` suffix inheritance
-/// 5. Live Photo pairing (`.MP4`/`.MOV` -> sibling `.HEIC`/`.JPG` sidecar)
+/// Multi-pass fuzzy matcher returning either a unique match, deterministically sorted
+/// ambiguous candidates, or Missing.
 pub fn match_sidecar_detailed(
     media: &Path,
     json_paths: &HashSet<PathBuf>,
@@ -192,13 +197,16 @@ fn match_inner(
     if suppl_matches.len() == 1 {
         return DetailedMatch::Matched(suppl_matches.remove(0));
     } else if suppl_matches.len() > 1 {
-        suppl_matches.sort_by_key(|p| p.as_os_str().len());
+        sort_candidates(&mut suppl_matches);
         return DetailedMatch::Ambiguous(suppl_matches);
     }
 
-    // Pass 2b: Long filename truncation (Google caps base names at ~46 chars before `.json`)
+    // Pass 2b: Long filename truncation (Google caps base names at 46 chars before `.json`)
+    // Only matches when the JSON stem is an exact truncation of `lower_name` (or its 46-char
+    // prefix plus a `.supplemental-metadata` truncation), never an unrelated longer filename.
     if lower_name.chars().count() >= 46 {
         let trunc46 = take_chars(&lower_name, 46);
+        let trunc46_dot = format!("{}.", trunc46);
         let mut trunc_candidates: Vec<PathBuf> = dir_jsons
             .iter()
             .filter(|jp| {
@@ -207,7 +215,18 @@ fn match_inner(
                     .and_then(|n| n.to_str())
                     .unwrap_or_default()
                     .to_lowercase();
-                jn.starts_with(&trunc46)
+                let Some(jstem) = jn.strip_suffix(".json") else {
+                    return false;
+                };
+                if jstem == trunc46 {
+                    return true;
+                }
+                if let Some(after) = jstem.strip_prefix(&trunc46_dot)
+                    && is_supplemental_truncation(after)
+                {
+                    return true;
+                }
+                jstem.starts_with(&trunc46) && lower_name.starts_with(jstem)
             })
             .cloned()
             .collect();
@@ -215,7 +234,7 @@ fn match_inner(
         if trunc_candidates.len() == 1 {
             return DetailedMatch::Matched(trunc_candidates.remove(0));
         } else if trunc_candidates.len() > 1 {
-            trunc_candidates.sort_by_key(|p| p.as_os_str().len());
+            sort_candidates(&mut trunc_candidates);
             return DetailedMatch::Ambiguous(trunc_candidates);
         }
     }
@@ -225,7 +244,6 @@ fn match_inner(
         media.extension().and_then(|e| e.to_str()),
     ) {
         // Pass 3: Duplicate `(N)` counter swap
-        // e.g. `IMG_1234(1).jpg` -> `IMG_1234.jpg(1).json` or `IMG_1234.jpg.supplemental-met(1).json`
         if stem.ends_with(')')
             && let Some(open_idx) = stem.rfind('(')
         {
@@ -260,7 +278,7 @@ fn match_inner(
             if counter_matches.len() == 1 {
                 return DetailedMatch::Matched(counter_matches.remove(0));
             } else if counter_matches.len() > 1 {
-                counter_matches.sort_by_key(|p| p.as_os_str().len());
+                sort_candidates(&mut counter_matches);
                 return DetailedMatch::Ambiguous(counter_matches);
             }
         }
