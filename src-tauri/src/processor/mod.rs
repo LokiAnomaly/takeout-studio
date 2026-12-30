@@ -38,7 +38,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use sysinfo::Disks;
 use tauri::AppHandle;
 
 pub fn check_preflight(
@@ -48,10 +47,7 @@ pub fn check_preflight(
     decisions: Option<&ReviewDecisions>,
 ) -> PreflightInfo {
     let target = Path::new(output_path);
-    let available_bytes = Disks::new_with_refreshed_list()
-        .ok()
-        .and_then(|disks| paths::find_best_mount_disk(&disks, target).map(|d| d.available_space()))
-        .unwrap_or(0);
+    let available_bytes = paths::available_space_for_path(Path::new(output_path));
 
     let resource_dir = exiftool::resolve_resource_dir(app);
     let exiftool_available = exiftool::is_exiftool_available(resource_dir.as_deref());

@@ -177,6 +177,7 @@ pub struct ScanSummary {
     pub wrong_extension_files: Vec<String>,
     pub scan_warnings: Vec<ScanWarning>,
 }
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanProgress {
@@ -225,7 +226,7 @@ pub struct CheckpointInfo {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreflightInfo {
-    pub available_bytes: u64,
+    pub available_bytes: Option<u64>,
     pub exiftool_available: bool,
     pub checkpoint: Option<CheckpointInfo>,
     pub overlap_error: Option<String>,

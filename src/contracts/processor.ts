@@ -39,7 +39,7 @@ export interface CheckpointInfo {
 }
 
 export interface PreflightInfo {
-  availableBytes: number;
+  availableBytes: number | null;
   exiftoolAvailable: boolean;
   checkpoint: CheckpointInfo | null;
   overlapError: string | null;

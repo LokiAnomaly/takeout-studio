@@ -255,10 +255,14 @@ export function ProcessExportScreen() {
     activeCheckpoint && resumeFromCheckpoint && !overlapError
   );
 
+  const availableBytes = preflight?.availableBytes ?? null;
+  const diskSpaceUnknown = preflight !== null && availableBytes === null;
   const hasEnoughSpace =
     preflight !== null &&
     scanSummary !== null &&
-    (preflight.availableBytes >= scanSummary.totalBytes || willResume);
+    (availableBytes === null ||
+      availableBytes >= scanSummary.totalBytes ||
+      willResume);
 
   const canStart =
     Boolean(outputPath) &&
@@ -520,9 +524,9 @@ export function ProcessExportScreen() {
     ? overlapError
     : !preflight
     ? "Checking destination folder…"
-    : !hasEnoughSpace
+    : !hasEnoughSpace && availableBytes !== null
     ? `Not enough free disk space (${formatBytes(
-        preflight.availableBytes
+        availableBytes
       )} available, ${formatBytes(scanSummary?.totalBytes ?? 0)} needed).`
     : willResume && activeCheckpoint
     ? `Resuming from checkpoint (${activeCheckpoint.completedCount.toLocaleString()} completed files skipped).`
@@ -908,7 +912,12 @@ export function ProcessExportScreen() {
                 ) : preflight && scanSummary ? (
                   <div className="space-y-2">
                     <div className="flex items-start gap-2 ts-caption">
-                      {hasEnoughSpace ? (
+                      {diskSpaceUnknown ? (
+                        <AlertTriangle
+                          className="w-4 h-4 text-[var(--warning)] shrink-0 mt-0.5"
+                          strokeWidth={1.5}
+                        />
+                      ) : hasEnoughSpace ? (
                         <CheckCircle2
                           className="w-4 h-4 text-[var(--success)] shrink-0 mt-0.5"
                           strokeWidth={1.5}
@@ -919,9 +928,20 @@ export function ProcessExportScreen() {
                           strokeWidth={1.5}
                         />
                       )}
-                      <span className="text-[var(--text-secondary)]">
-                        {formatBytes(preflight.availableBytes)} free ·{" "}
-                        {formatBytes(scanSummary.totalBytes)} content size
+                      <span
+                        className={
+                          diskSpaceUnknown
+                            ? "text-[var(--warning)]"
+                            : "text-[var(--text-secondary)]"
+                        }
+                      >
+                        {diskSpaceUnknown
+                          ? `Could not verify free space on this drive · make sure at least ${formatBytes(
+                              scanSummary.totalBytes
+                            )} is available.`
+                          : `${formatBytes(availableBytes!)} free · ${formatBytes(
+                              scanSummary.totalBytes
+                            )} content size`}
                       </span>
                     </div>
 
