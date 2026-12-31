@@ -502,6 +502,15 @@ Contributions, bug reports, and feature suggestions are welcome:
 
 ---
 
+## Code signing policy
+
+Free code signing is provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(application in progress for upcoming Windows releases)*.
+
+- **Build provenance:** Release binaries are built exclusively by automated [GitHub Actions](.github/workflows/release.yml) workflows directly from this public repository—never on a personal machine.
+- **Team & roles:** Maintainer, committer, and approver: **Anshuman Tripathy** ([@nuweshhh](https://github.com/nuweshhh)), with MFA enabled on GitHub and SignPath accounts.
+- **Third-party binaries:** Windows installers bundle upstream [ExifTool](https://exiftool.org/) by Phil Harvey (which is not signed with Takeout Studio's certificate).
+- **Privacy policy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
 ## License and Acknowledgements
 
 ### License
